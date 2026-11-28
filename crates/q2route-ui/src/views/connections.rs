@@ -1,7 +1,10 @@
 //! Connections: live table of active and recently ended connections, with
 //! an add-to-group context menu.
 
+use std::collections::HashSet;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use super::conn_groups::{AppGroup, GroupCache, GroupKey, VisibleRow};
 
 use eframe::egui::{self, RichText};
 use q2route_core::config::{GroupId, Rule};
@@ -116,8 +119,19 @@ fn now_ms() -> u64 {
         .map_or(0, |d| d.as_millis() as u64)
 }
 
+#[derive(Default, Clone, Copy, PartialEq, Eq, Debug)]
+enum ViewMode {
+    #[default]
+    ByApp,
+    AllConnections,
+}
+
 #[derive(Default)]
 pub struct ConnectionsView {
+    mode: ViewMode,
+    expanded: HashSet<GroupKey>,
+    cache: GroupCache,
+    generation: u64,
     filter: Filter,
     conns: Vec<ConnInfo>,
     pending: Option<oneshot::Receiver<Response>>,
@@ -128,6 +142,16 @@ pub struct ConnectionsView {
 }
 
 impl ConnectionsView {
+    /// Called only on a received refresh, not every paint frame.
+    fn replace_connections(&mut self, conns: Vec<ConnInfo>) -> bool {
+        if self.conns == conns {
+            return false;
+        }
+        self.conns = conns;
+        self.generation = self.generation.wrapping_add(1);
+        true
+    }
+
     /// Collects a finished poll and sends the next one when due.
     fn poll(&mut self, ctx: &egui::Context, client: &Client, req: &mut Requests) {
         if let Some(rx) = self.pending.as_mut() {
@@ -148,7 +172,8 @@ impl ConnectionsView {
             }
         }
         if self.incoming.is_some() && !egui::Popup::is_any_open(ctx) {
-            self.conns = self.incoming.take().unwrap_or_default();
+            let incoming = self.incoming.take().unwrap_or_default();
+            self.replace_connections(incoming);
         }
         if due(self.pending.is_some(), self.last_sent.map(|t| t.elapsed())) {
             self.pending = Some(client.send(Request::GetConnections));
@@ -169,14 +194,39 @@ impl ConnectionsView {
             ui.text_edit_singleline(&mut self.filter.text);
             ui.checkbox(&mut self.filter.active_only, "Active only");
         });
-        let rows = filter(&self.conns, &self.filter);
-        ui.label(format!("{} shown", rows.len()));
+        ui.horizontal(|ui| {
+            ui.selectable_value(&mut self.mode, ViewMode::ByApp, "By app");
+            ui.selectable_value(&mut self.mode, ViewMode::AllConnections, "All connections");
+        });
+        self.cache
+            .update(&self.conns, self.generation, &self.filter, &self.expanded);
+        if self.mode == ViewMode::ByApp {
+            ui.horizontal(|ui| {
+                if ui.small_button("Expand all").clicked() {
+                    self.expanded
+                        .extend(self.cache.groups.iter().map(|g| g.key.clone()));
+                }
+                if ui.small_button("Collapse all").clicked() {
+                    self.expanded.clear();
+                }
+            });
+            self.cache
+                .update(&self.conns, self.generation, &self.filter, &self.expanded);
+        }
+        ui.label(format!("{} connections shown", self.cache.filtered.len()));
         ui.separator();
         ui.spacing_mut().item_spacing.x = 6.0;
         let now = now_ms();
         let scroll_h = (ui.available_height() - 24.0).max(ROW_HEIGHT);
-        // The table is wider than the default window: scroll it sideways as
-        // a whole so header and rows stay aligned.
+        let grouped = self.mode == ViewMode::ByApp;
+        // Both views virtualize fixed-height rows. Only visible rows format labels.
+        let flat_rows = &self.cache.filtered;
+        let len = if grouped {
+            self.cache.rows.len()
+        } else {
+            flat_rows.len()
+        };
+        let mut toggled = None;
         egui::ScrollArea::horizontal()
             .id_salt("connections_table")
             .show(ui, |ui| {
@@ -189,19 +239,118 @@ impl ConnectionsView {
                     }
                 });
                 egui::ScrollArea::vertical()
-                    .id_salt("connections_rows")
+                    .id_salt(("connections_rows", grouped))
                     .auto_shrink([true, false])
                     .max_height((scroll_h - ROW_HEIGHT - 12.0).max(ROW_HEIGHT))
-                    .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
-                        for c in &rows[range] {
-                            if let Some(request) = row(ui, c, snap, now, client, req) {
+                    .show_rows(ui, ROW_HEIGHT, len, |ui, range| {
+                        // Explicit row height prevents long paths from breaking virtualization.
+                        for index in range {
+                            if grouped {
+                                match &self.cache.rows[index] {
+                                    VisibleRow::Parent(group) => {
+                                        let g = &self.cache.groups[*group];
+                                        if parent_row(
+                                            ui,
+                                            g,
+                                            self.expanded.contains(&g.key),
+                                            snap,
+                                            client,
+                                            req,
+                                        ) {
+                                            toggled = Some(g.key.clone());
+                                        }
+                                    }
+                                    VisibleRow::Child(child) => {
+                                        if let Some(request) = row(
+                                            ui,
+                                            &self.conns[*child],
+                                            snap,
+                                            now,
+                                            client,
+                                            req,
+                                            true,
+                                        ) {
+                                            req.send(client, request);
+                                        }
+                                    }
+                                }
+                            } else if let Some(request) = row(
+                                ui,
+                                &self.conns[flat_rows[index]],
+                                snap,
+                                now,
+                                client,
+                                req,
+                                false,
+                            ) {
                                 req.send(client, request);
                             }
                         }
                     });
             });
+        if let Some(key) = toggled {
+            if !self.expanded.remove(&key) {
+                self.expanded.insert(key);
+            }
+        }
         ui.weak("Block internet applies live. Allow disables the exact app rule and restores normal routing.");
     }
+}
+
+fn parent_row(
+    ui: &mut egui::Ui,
+    g: &AppGroup,
+    expanded: bool,
+    snap: Option<&StateSnapshot>,
+    client: &Client,
+    req: &mut Requests,
+) -> bool {
+    let route = match &g.route {
+        None => "Mixed".into(),
+        Some(Route::Proxy(id)) => snap
+            .and_then(|s| dashboard::profile(&s.config, id))
+            .map_or_else(|| format!("Proxy ({id})"), |p| p.name.clone()),
+        Some(route) => route_label(route),
+    };
+    let cells = [
+        format!("{} {}", if expanded { "-" } else { "+" }, g.exe),
+        g.key.pid.to_string(),
+        format!("{} active / {} total", g.active, g.total),
+        String::new(),
+        route,
+        String::new(),
+        "Newest start".into(),
+        human_bytes(g.up),
+        human_bytes(g.down),
+        // Milliseconds since Unix epoch, formatted as UTC clock with full value in tooltip.
+        format!(
+            "{:02}:{:02}:{:02} UTC",
+            g.newest_ms / 3_600_000 % 24,
+            g.newest_ms / 60_000 % 60,
+            g.newest_ms / 1000 % 60
+        ),
+    ];
+    let inner = ui.horizontal(|ui| {
+        for (i, (text, width)) in cells.into_iter().zip(COLS).enumerate() {
+            let response = ui.add_sized(
+                [width, ROW_HEIGHT],
+                egui::Label::new(RichText::new(text).strong()).truncate(),
+            );
+            if i == 0 {
+                response.on_hover_text(&g.exe_path);
+            } else if i == 9 {
+                response
+                    .on_hover_text(format!("Newest start: {} ms since Unix epoch", g.newest_ms));
+            }
+        }
+    });
+    let response = ui.interact(
+        inner.response.rect,
+        ui.make_persistent_id(("app_parent", &g.key)),
+        egui::Sense::click(),
+    );
+    response.context_menu(|ui| internet_menu(ui, &g.exe, &g.exe_path, snap.is_some(), client, req));
+    response.clicked()
 }
 
 fn group_name(snap: Option<&StateSnapshot>, c: &ConnInfo) -> String {
@@ -220,6 +369,7 @@ fn row(
     now: u64,
     client: &Client,
     req: &mut Requests,
+    indent: bool,
 ) -> Option<Request> {
     let ended = c.ended_ms.is_some();
     let dest = match &c.domain {
@@ -234,7 +384,11 @@ fn row(
     let proto = format!("{:?}", c.proto).to_uppercase();
     let dur = duration_label(c.ended_ms.unwrap_or(now).saturating_sub(c.started_ms));
     let cells = [
-        c.exe.clone(),
+        if indent {
+            format!("    {}", c.exe)
+        } else {
+            c.exe.clone()
+        },
         c.pid.to_string(),
         dest,
         proto,
@@ -279,36 +433,38 @@ fn group_items(
     }
 }
 
-fn menu(
+/// Shared M14 exact-path controls for both connection and process rows.
+fn internet_menu(
     ui: &mut egui::Ui,
-    c: &ConnInfo,
-    snap: Option<&StateSnapshot>,
+    exe: &str,
+    path: &str,
+    available: bool,
     client: &Client,
     req: &mut Requests,
-) -> Option<Request> {
-    if snap.is_some() {
-        let known = super::app_rules::exact_exe(&c.exe_path);
+) {
+    if available {
+        let known = super::app_rules::exact_exe(path);
         let mut allow = None;
         ui.add_enabled_ui(known && client.connected() && req.app_rules_ready(), |ui| {
-            if ui.button(format!("Block internet for {}", c.exe)).clicked() {
+            if ui.button(format!("Block internet for {}", exe)).clicked() {
                 allow = Some(false);
             }
-            if ui.button(format!("Allow internet for {}", c.exe)).clicked() {
+            if ui.button(format!("Allow internet for {}", exe)).clicked() {
                 allow = Some(true);
             }
         })
         .response
         .on_hover_text(if known {
-            &c.exe_path
+            path
         } else {
             "Full executable path is unavailable"
         });
         if let Some(allow) = allow {
             let mut rules = req.app_rules().to_vec();
-            if super::app_rules::set_internet(&mut rules, &c.exe_path, allow).is_ok() {
+            if super::app_rules::set_internet(&mut rules, path, allow).is_ok() {
                 ui.close();
                 req.write_app_rules(rules, |r| client.send(r));
-                return None;
+                return;
             }
         }
         if !req.app_rules_ready() {
@@ -316,6 +472,16 @@ fn menu(
         }
         ui.separator();
     }
+}
+
+fn menu(
+    ui: &mut egui::Ui,
+    c: &ConnInfo,
+    snap: Option<&StateSnapshot>,
+    client: &Client,
+    req: &mut Requests,
+) -> Option<Request> {
+    internet_menu(ui, &c.exe, &c.exe_path, snap.is_some(), client, req);
     let mut pick = None;
     if let Some(rule) = app_rule(&c.exe) {
         let label = if rule.include_children {
@@ -359,6 +525,34 @@ fn menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn grouped_view_is_default_and_session_mode_is_retained() {
+        let mut view = ConnectionsView::default();
+        assert_eq!(view.mode, ViewMode::ByApp);
+        view.mode = ViewMode::AllConnections;
+        assert!(!view.replace_connections(vec![]));
+        assert_eq!(view.mode, ViewMode::AllConnections);
+    }
+
+    #[test]
+    fn identical_refresh_keeps_generation_and_expanded_keys() {
+        let mut view = ConnectionsView::default();
+        let rows = vec![conn("demo.exe", None, "192.0.2.1:443", None, false)];
+        assert!(view.replace_connections(rows.clone()));
+        let generation = view.generation;
+        let key = GroupKey {
+            app: rows[0].exe_path.clone(),
+            pid: rows[0].pid,
+        };
+        view.expanded.insert(key.clone());
+        assert!(!view.replace_connections(rows.clone()));
+        assert_eq!(view.generation, generation);
+        let mut updated = rows;
+        updated[0].up = Some(10);
+        assert!(view.replace_connections(updated));
+        assert!(view.expanded.contains(&key));
+    }
     use q2route_core::config::Protocol;
 
     fn conn(
