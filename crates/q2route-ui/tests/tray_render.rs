@@ -2,8 +2,8 @@
 
 use q2route_ui::tray_icon_render::{render_icon, TrafficHistory, SIZE};
 
-const UP: [u8; 3] = [0xE3, 0xE7, 0xED];
-const DOWN: [u8; 3] = [0xA4, 0xB4, 0xC8];
+const UP: [u8; 3] = [0xF0, 0xA0, 0x4B];
+const DOWN: [u8; 3] = [0xA7, 0x8B, 0xFA];
 
 fn count(px: &[u8], rgb: [u8; 3]) -> usize {
     px.as_chunks::<4>()
@@ -78,13 +78,30 @@ fn ring_keeps_last_eight() {
 }
 
 #[test]
-fn traffic_palette_is_neutral_and_route_independent() {
-    use q2route_ui::theme::{contrast_ratio, Palette};
+fn traffic_palette_has_distinct_hues_and_is_route_independent() {
+    use q2route_ui::theme::Palette;
+    let distance_squared = |a: eframe::egui::Color32, b: eframe::egui::Color32| {
+        [(a.r(), b.r()), (a.g(), b.g()), (a.b(), b.b())]
+            .into_iter()
+            .map(|(a, b)| (i32::from(a) - i32::from(b)).pow(2))
+            .sum::<i32>()
+    };
     for p in [Palette::DARK, Palette::LIGHT] {
-        for c in [p.upload, p.download, p.stopped] {
-            assert!(![p.proxy, p.direct, p.block].contains(&c));
+        let traffic = [p.upload, p.download, p.stopped];
+        for (i, c) in traffic.into_iter().enumerate() {
+            for other in traffic
+                .into_iter()
+                .skip(i + 1)
+                .chain([p.proxy, p.direct, p.block])
+            {
+                assert!(
+                    distance_squared(c, other) >= 50 * 50,
+                    "{c:?} too close to {other:?}"
+                );
+            }
         }
-        assert!(contrast_ratio(p.upload, p.download) > 1.5);
+        assert!(p.upload.r() > p.upload.g() && p.upload.g() > p.upload.b());
+        assert!(p.download.b() > p.download.r() && p.download.r() > p.download.g());
         assert_eq!(p.stopped.r(), p.stopped.g());
         assert_eq!(p.stopped.g(), p.stopped.b());
     }

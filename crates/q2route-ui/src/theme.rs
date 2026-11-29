@@ -45,8 +45,8 @@ impl Palette {
         secondary: rgb(0xBCC9D9),
         muted: rgb(0xA4B4C8),
         accent: rgb(0x8AB8FF),
-        upload: rgb(0xE3E7ED),
-        download: rgb(0xA4B4C8),
+        upload: rgb(0xF0A04B),
+        download: rgb(0xA78BFA),
         stopped: rgb(0x777777),
         proxy: rgb(0x8AB8FF),
         direct: rgb(0x71D9AD),
@@ -63,8 +63,8 @@ impl Palette {
         secondary: rgb(0x384A60),
         muted: rgb(0x506177),
         accent: rgb(0x2459A8),
-        upload: rgb(0x18212D),
-        download: rgb(0x68717C),
+        upload: rgb(0xA65B12),
+        download: rgb(0x7543B5),
         stopped: rgb(0x777777),
         proxy: rgb(0x2459A8),
         direct: rgb(0x126B45),
@@ -132,10 +132,31 @@ impl From<bool> for crate::settings::Theme {
     }
 }
 
-/// Explicit interim font setup. Vendored Inter/mono/icon assets are blocked;
-/// see assets/fonts/README.md. This does not claim custom fonts are installed.
+/// Embedded OFL fonts, with egui defaults retained as missing-glyph fallbacks.
 pub fn install_fonts(ctx: &egui::Context) {
-    ctx.set_fonts(egui::FontDefinitions::default());
+    let mut fonts = egui::FontDefinitions::default();
+    for (name, bytes, family) in [
+        (
+            "Inter",
+            include_bytes!("../../../vendor/fonts/Inter-subset.ttf").as_slice(),
+            egui::FontFamily::Proportional,
+        ),
+        (
+            "JetBrains Mono",
+            include_bytes!("../../../vendor/fonts/JetBrainsMono.ttf").as_slice(),
+            egui::FontFamily::Monospace,
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), egui::FontData::from_static(bytes).into());
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, name.into());
+    }
+    ctx.set_fonts(fonts);
 }
 
 pub fn apply(ctx: &egui::Context, theme: impl Into<crate::settings::Theme>) {

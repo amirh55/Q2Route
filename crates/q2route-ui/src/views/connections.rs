@@ -28,7 +28,7 @@ fn connection_rows_use_design_system_height() {
 }
 /// Column widths: App, PID, Destination, Proto, Route, Group, Why, up, down, Duration.
 const COLS: [f32; 10] = [
-    110.0, 50.0, 250.0, 40.0, 90.0, 100.0, 130.0, 62.0, 62.0, 62.0,
+    110.0, 50.0, 250.0, 40.0, 90.0, 100.0, 130.0, 62.0, 62.0, 90.0,
 ];
 const HEADERS: [&str; 10] = [
     "App",
@@ -156,6 +156,16 @@ impl ConnectionsView {
         view
     }
 
+    /// Synthetic preview state: show an expanded app including ended children.
+    pub fn preview_expand_first(&mut self) {
+        self.filter.active_only = false;
+        self.cache
+            .update(&self.conns, self.generation, &self.filter, &self.expanded);
+        if let Some(group) = self.cache.groups.first() {
+            self.expanded.insert(group.key.clone());
+        }
+    }
+
     /// Called only on a received refresh, not every paint frame.
     fn replace_connections(&mut self, conns: Vec<ConnInfo>) -> bool {
         if self.conns == conns {
@@ -250,6 +260,10 @@ impl ConnectionsView {
         egui::ScrollArea::horizontal()
             .id_salt("connections_table")
             .show(ui, |ui| {
+                // Reserve the full table before laying out cells. Otherwise the last
+                // cell inherits the viewport's remaining width and truncates even
+                // though the outer scroll area supports horizontal scrolling.
+                ui.set_min_width(COLS.iter().sum::<f32>() + theme::SM * (COLS.len() - 1) as f32);
                 ui.horizontal(|ui| {
                     for (h, w) in HEADERS.iter().zip(COLS) {
                         ui.add_sized(
@@ -622,6 +636,94 @@ fn menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_expansion_includes_ended_children() {
+        let mut view = ConnectionsView::preview(vec![
+            conn("demo.exe", None, "127.0.0.1:443", None, false),
+            conn("demo.exe", None, "127.0.0.1:443", None, true),
+        ]);
+        view.preview_expand_first();
+        view.cache
+            .update(&view.conns, view.generation, &view.filter, &view.expanded);
+        assert!(!view.filter.active_only);
+        assert_eq!(view.expanded.len(), 1);
+        assert_eq!(view.cache.rows.len(), 3);
+    }
+
+    #[test]
+    fn duration_is_fully_visible_after_horizontal_scroll_at_1200px() {
+        for mode in [ViewMode::ByApp, ViewMode::AllConnections] {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx, crate::settings::Theme::Dark);
+            let (client, _) = Client::preview(crate::preview::snapshot(), |_| Response::Ok);
+            let mut req = Requests::default();
+            let mut c = conn("demo.exe", None, "127.0.0.1:443", None, true);
+            c.ended_ms = Some(11_640_000);
+            let mut view = ConnectionsView::preview(vec![c]);
+            view.filter.active_only = false;
+            view.mode = mode;
+            let mut output = None;
+            for frame in 0..4 {
+                output = Some(ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1200.0, 800.0),
+                        )),
+                        events: if frame == 1 {
+                            vec![
+                                egui::Event::PointerMoved(egui::pos2(700.0, 350.0)),
+                                egui::Event::MouseWheel {
+                                    unit: egui::MouseWheelUnit::Point,
+                                    delta: egui::vec2(-10_000.0, 0.0),
+                                    phase: egui::TouchPhase::Move,
+                                    source: egui::MouseWheelSource::Unknown,
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                            ]
+                        } else {
+                            vec![]
+                        },
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::Panel::left("sidebar")
+                            .exact_size(220.0)
+                            .show(ui, |_| {});
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            view.show(ui, None, &client, &mut req);
+                        });
+                    },
+                ));
+                output.as_mut().unwrap().textures_delta.clear();
+            }
+            let output = output.unwrap();
+            for needle in if mode == ViewMode::AllConnections {
+                vec!["Duration", "3h 14m"]
+            } else {
+                vec!["Duration"]
+            } {
+                let shape = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == needle => {
+                            Some((shape.clip_rect, text))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {needle} in {mode:?}"));
+                assert!(!shape.1.galley.elided, "{needle} truncated in {mode:?}");
+                let rect = shape.1.galley.rect.translate(shape.1.pos.to_vec2());
+                assert!(
+                    shape.0.contains_rect(rect),
+                    "{needle} clipped in {mode:?}: {rect:?} vs {:?}",
+                    shape.0
+                );
+            }
+        }
+    }
 
     #[test]
     fn ended_connection_text_is_weaker_than_active_children() {
