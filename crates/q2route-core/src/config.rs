@@ -446,12 +446,14 @@ impl Config {
     pub fn open_secrets(&mut self, codec: &dyn SecretCodec) {
         for p in &mut self.proxies {
             p.password_unreadable = false;
-            if p.password.is_none() {
-                if let Some(sealed) = &p.password_enc {
-                    match codec.open(sealed) {
-                        Ok(plain) => p.password = Some(plain),
-                        Err(_) => p.password_unreadable = true,
-                    }
+            if p.password.is_some() {
+                // A supplied plaintext backup takes precedence over a stale blob
+                // and must be marked for resealing by the migration caller.
+                p.password_enc = None;
+            } else if let Some(sealed) = &p.password_enc {
+                match codec.open(sealed) {
+                    Ok(plain) => p.password = Some(plain),
+                    Err(_) => p.password_unreadable = true,
                 }
             }
             p.has_password = p.password.is_some() || p.password_enc.is_some();
