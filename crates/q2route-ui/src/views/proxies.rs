@@ -70,6 +70,8 @@ struct Form {
     port: String,
     username: String,
     password: String,
+    has_password: bool,
+    clear_password: bool,
 }
 
 impl Default for Form {
@@ -82,6 +84,8 @@ impl Default for Form {
             port: String::new(),
             username: String::new(),
             password: String::new(),
+            has_password: false,
+            clear_password: false,
         }
     }
 }
@@ -95,8 +99,27 @@ impl Form {
             host: p.host.clone(),
             port: p.port.to_string(),
             username: p.username.clone().unwrap_or_default(),
-            password: p.password.clone().unwrap_or_default(),
+            password: String::new(),
+            has_password: p.has_password,
+            clear_password: false,
         }
+    }
+
+    fn password_hint(&self) -> &'static str {
+        if self.has_password && !self.clear_password {
+            "•••• saved (leave empty to keep)"
+        } else {
+            ""
+        }
+    }
+
+    fn clear_password(&mut self) {
+        self.password.clear();
+        self.clear_password = true;
+    }
+
+    fn request(&self, cfg: &Config) -> Result<Request, &'static str> {
+        self.to_profile(cfg).map(Request::UpsertProxy)
     }
 
     fn to_profile(&self, cfg: &Config) -> Result<ProxyProfile, &'static str> {
@@ -121,8 +144,16 @@ impl Form {
             port,
             username: opt(self.username.trim()),
             password: opt(&self.password),
+            password_enc: None,
+            has_password: false,
+            password_unreadable: false,
+            clear_password: self.clear_password && self.password.is_empty(),
         })
     }
+}
+
+fn password_warning(unreadable: bool) -> Option<&'static str> {
+    unreadable.then_some("Password can't be read on this PC; enter it again.")
 }
 
 /// A unique id derived from `name`: lowercase alphanumerics and dashes.
@@ -254,7 +285,17 @@ impl ProxiesView {
                     ui.text_edit_singleline(&mut form.username);
                     ui.end_row();
                     ui.label("Password");
-                    ui.add(egui::TextEdit::singleline(&mut form.password).password(true));
+                    let hint = form.password_hint();
+                    ui.horizontal(|ui| {
+                        ui.add(
+                            egui::TextEdit::singleline(&mut form.password)
+                                .password(true)
+                                .hint_text(hint),
+                        );
+                        if widgets::button(ui, "Clear password", ButtonKind::Secondary).clicked() {
+                            form.clear_password();
+                        }
+                    });
                     ui.end_row();
                 });
             ui.horizontal_wrapped(|ui| {
@@ -262,9 +303,9 @@ impl ProxiesView {
                 close = widgets::button(ui, "Cancel", ButtonKind::Secondary).clicked();
             });
             if save {
-                match form.to_profile(&s.config) {
-                    Ok(p) => {
-                        req.send(client, Request::UpsertProxy(p));
+                match form.request(&s.config) {
+                    Ok(request) => {
+                        req.send(client, request);
                         close = true;
                     }
                     Err(e) => self.form_error = Some(e),
@@ -307,6 +348,9 @@ impl ProxiesView {
             };
         });
         ui.monospace(format!("{} {}:{}", kind_label(p.kind), p.host, p.port));
+        if let Some(warning) = password_warning(p.password_unreadable) {
+            ui.colored_label(theme::palette(ui).warning, warning);
+        }
         ui.horizontal_wrapped(|ui| {
             let testing = matches!(self.tests.get(&p.id), Some(TestState::Running(_)));
             if ui
@@ -346,6 +390,83 @@ impl ProxiesView {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn editing_never_prefills_a_password_and_empty_keeps_it() {
+        let cfg = Config::seed();
+        let mut proxy = cfg.proxies[0].clone();
+        proxy.password = Some("hunter2".into());
+        proxy.has_password = true;
+        let form = Form::from_profile(&proxy);
+        assert!(form.password.is_empty());
+        assert_eq!(form.password_hint(), "•••• saved (leave empty to keep)");
+        let Request::UpsertProxy(mapped) = form.request(&cfg).unwrap() else {
+            panic!("expected UpsertProxy");
+        };
+        assert_eq!(mapped.password, None);
+        assert_eq!(mapped.password_enc, None);
+        assert!(!mapped.clear_password);
+    }
+
+    #[test]
+    fn clear_is_explicit_and_a_replacement_overrides_clear() {
+        let cfg = Config::seed();
+        let mut form = Form::from_profile(&cfg.proxies[0]);
+        form.password = "hunter2".into();
+        form.clear_password();
+        assert!(form.password.is_empty());
+        assert_eq!(form.password_hint(), "");
+        let Request::UpsertProxy(cleared) = form.request(&cfg).unwrap() else {
+            panic!("expected UpsertProxy");
+        };
+        assert!(cleared.clear_password);
+        assert_eq!(cleared.password, None);
+        form.password = "hunter2 replacement".into();
+        let Request::UpsertProxy(replaced) = form.request(&cfg).unwrap() else {
+            panic!("expected UpsertProxy");
+        };
+        assert_eq!(replaced.password.as_deref(), Some("hunter2 replacement"));
+        assert!(!replaced.clear_password);
+    }
+
+    #[test]
+    fn new_password_hint_and_unreadable_warning_are_exact() {
+        assert_eq!(Form::default().password_hint(), "");
+        assert_eq!(password_warning(false), None);
+        assert_eq!(
+            password_warning(true),
+            Some("Password can't be read on this PC; enter it again.")
+        );
+    }
+
+    #[test]
+    fn unreadable_password_is_kept_unless_explicitly_cleared() {
+        let cfg = Config::seed();
+        let mut proxy = cfg.proxies[0].clone();
+        proxy.password_enc = Some("dpapi:fake-unreadable".into());
+        proxy.password_unreadable = true;
+        proxy.has_password = true;
+        let form = Form::from_profile(&proxy);
+        let Request::UpsertProxy(mapped) = form.request(&cfg).unwrap() else {
+            panic!("expected UpsertProxy");
+        };
+        assert!(form.password.is_empty());
+        assert!(!mapped.clear_password);
+        assert!(!mapped.password_unreadable);
+        assert!(mapped.password_enc.is_none());
+    }
+
+    #[test]
+    fn replacement_password_preserves_whitespace() {
+        let cfg = Config::seed();
+        let mut form = Form::from_profile(&cfg.proxies[0]);
+        form.password = " hunter2 ".into();
+        let Request::UpsertProxy(mapped) = form.request(&cfg).unwrap() else {
+            panic!("expected UpsertProxy");
+        };
+        assert_eq!(mapped.password.as_deref(), Some(" hunter2 "));
+        assert!(!mapped.clear_password);
+    }
 
     #[test]
     fn ids_are_unique_slugs() {
