@@ -2,13 +2,14 @@
 
 use std::collections::HashMap;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use q2route_core::config::{Config, ProfileId, ProxyKind, ProxyProfile};
 use q2route_core::ipc::{Request, Response, StateSnapshot};
 use tokio::sync::oneshot;
 
 use crate::app::Requests;
 use crate::client::Client;
+use crate::theme::{self, widgets, ButtonKind};
 use crate::views::placeholder::LATER;
 
 const KINDS: [(ProxyKind, &str); 3] = [
@@ -189,32 +190,34 @@ impl ProxiesView {
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
         }
-        ui.horizontal(|ui| {
-            ui.heading("Proxies");
-            if ui.button("Add proxy").clicked() {
+        ui.horizontal_wrapped(|ui| {
+            widgets::header(ui, "Proxies", "");
+            if widgets::button(ui, "Add proxy", ButtonKind::Primary).clicked() {
                 self.form = Some(Form::default());
                 self.form_error = None;
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(theme::SM);
         // One wrapping block per proxy (not a wide grid) so a narrow window never scrolls sideways.
         for p in &s.config.proxies {
-            self.row(ui, s, p, client, req);
-            ui.separator();
+            widgets::card(ui, |ui| self.row(ui, s, p, client, req));
+            ui.add_space(theme::SM);
         }
-        ui.add_space(8.0);
+        ui.add_space(theme::SM);
         // State comes from the live snapshot; the click is sent at once.
         let mut v6 = s.config.settings.proxy_ipv6;
         let busy = self.ipv6_pending.is_some();
         let clicked = ui
-            .add_enabled(!busy, egui::Checkbox::new(&mut v6, "Proxy IPv6 traffic"))
+            .add_enabled_ui(!busy, |ui| {
+                widgets::toggle_row(ui, &mut v6, "Proxy IPv6 traffic", PROXY_IPV6_HINT)
+            })
+            .inner
             .changed();
-        ui.weak(PROXY_IPV6_HINT);
         if clicked && !busy {
             self.ipv6_pending = Some(client.send(Request::SetProxyIpv6 { enabled: v6 }));
         }
         if let Some(form) = self.form.as_mut() {
-            ui.add_space(12.0);
+            ui.add_space(theme::MD);
             ui.separator();
             let mut close = false;
             let mut save = false;
@@ -225,7 +228,7 @@ impl ProxiesView {
             });
             egui::Grid::new("proxy-form")
                 .num_columns(2)
-                .spacing([12.0, 6.0])
+                .spacing([theme::MD, theme::SM])
                 .show(ui, |ui| {
                     ui.label("Name");
                     ui.text_edit_singleline(&mut form.name);
@@ -243,7 +246,9 @@ impl ProxiesView {
                     ui.text_edit_singleline(&mut form.host);
                     ui.end_row();
                     ui.label("Port");
-                    ui.add(egui::TextEdit::singleline(&mut form.port).desired_width(80.0));
+                    ui.add(
+                        egui::TextEdit::singleline(&mut form.port).desired_width(theme::LG * 5.0),
+                    );
                     ui.end_row();
                     ui.label("Username");
                     ui.text_edit_singleline(&mut form.username);
@@ -252,9 +257,9 @@ impl ProxiesView {
                     ui.add(egui::TextEdit::singleline(&mut form.password).password(true));
                     ui.end_row();
                 });
-            ui.horizontal(|ui| {
-                save = ui.button("Save").clicked();
-                close = ui.button("Cancel").clicked();
+            ui.horizontal_wrapped(|ui| {
+                save = widgets::button(ui, "Save", ButtonKind::Primary).clicked();
+                close = widgets::button(ui, "Cancel", ButtonKind::Secondary).clicked();
             });
             if save {
                 match form.to_profile(&s.config) {
@@ -266,7 +271,7 @@ impl ProxiesView {
                 }
             }
             if let Some(e) = self.form_error {
-                ui.colored_label(ui.visuals().error_fg_color, e);
+                ui.colored_label(theme::palette(ui).error, e);
             }
             if close {
                 self.form = None;
@@ -290,12 +295,18 @@ impl ProxiesView {
         ui.horizontal_wrapped(|ui| {
             ui.label(name);
             match s.proxy_up.get(&p.id) {
-                Some(true) => ui.colored_label(Color32::from_rgb(0x66, 0xbb, 0x6a), "Up"),
-                Some(false) => ui.colored_label(ui.visuals().error_fg_color, "Down"),
-                None => ui.weak("Not in use"),
+                Some(true) => {
+                    widgets::status(ui, "Up", theme::palette(ui).direct);
+                }
+                Some(false) => {
+                    widgets::status(ui, "Down", theme::palette(ui).error);
+                }
+                None => {
+                    widgets::status(ui, "Not in use", theme::palette(ui).muted);
+                }
             };
         });
-        ui.label(format!("{} {}:{}", kind_label(p.kind), p.host, p.port));
+        ui.monospace(format!("{} {}:{}", kind_label(p.kind), p.host, p.port));
         ui.horizontal_wrapped(|ui| {
             let testing = matches!(self.tests.get(&p.id), Some(TestState::Running(_)));
             if ui
@@ -307,11 +318,11 @@ impl ProxiesView {
                     TestState::Running(client.send(Request::TestProxy { id: p.id.clone() })),
                 );
             }
-            if ui.button("Edit").clicked() {
+            if widgets::button(ui, "Edit", ButtonKind::Secondary).clicked() {
                 self.form = Some(Form::from_profile(p));
                 self.form_error = None;
             }
-            if ui.button("Delete").clicked() {
+            if widgets::button(ui, "Delete", ButtonKind::Danger).clicked() {
                 req.send(client, Request::DeleteProxy { id: p.id.clone() });
             }
             ui.add_enabled(false, egui::Button::new("Set as default"))
@@ -322,10 +333,10 @@ impl ProxiesView {
                 ui.spinner();
             }
             Some(TestState::Done { ok: true, text }) => {
-                ui.colored_label(Color32::from_rgb(0x66, 0xbb, 0x6a), text);
+                ui.colored_label(theme::palette(ui).direct, text);
             }
             Some(TestState::Done { ok: false, text }) => {
-                ui.colored_label(ui.visuals().error_fg_color, text);
+                ui.colored_label(theme::palette(ui).error, text);
             }
             None => {}
         }

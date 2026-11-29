@@ -2,13 +2,15 @@
 
 use std::collections::HashSet;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui;
 use q2route_core::config::{Action, Group, GroupId, Protocol, Rule};
+use q2route_core::decide::Route;
 use q2route_core::ipc::{ProcEntry, Request, Response, StateSnapshot};
 use tokio::sync::oneshot;
 
 use crate::app::Requests;
 use crate::client::Client;
+use crate::theme::{self, widgets, ButtonKind};
 use crate::views::dashboard::{self, action_switch, rule_summary};
 
 const HINT: &str = "One per line. Apps: steam.exe, C:\\Games\\x.exe or a folder ending in \\. \
@@ -110,15 +112,16 @@ pub fn apply_edit(
     Some(rules)
 }
 
-fn action_badge(s: &StateSnapshot, a: &Action) -> (String, Color32) {
-    match a {
-        Action::Direct => ("Direct".into(), dashboard::DIRECT),
-        Action::Block => ("Block".into(), dashboard::BLOCK),
+fn action_badge(ui: &mut egui::Ui, s: &StateSnapshot, a: &Action) {
+    let (label, route): (String, Route) = match a {
+        Action::Direct => ("Direct".into(), Route::Direct),
+        Action::Block => ("Block".into(), Route::Block),
         Action::Proxy(id) => (
             dashboard::profile(&s.config, id).map_or(id.clone(), |p| p.name.clone()),
-            dashboard::PROXY,
+            Route::Proxy(id.clone()),
         ),
-    }
+    };
+    widgets::route_badge(ui, &route, &label);
 }
 
 fn protocol_name(p: Option<Protocol>) -> &'static str {
@@ -178,21 +181,21 @@ impl ProcPicker {
         }
         let (mut close, mut picked) = (false, None);
         ui.group(|ui| {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 ui.label("Filter");
                 ui.text_edit_singleline(&mut self.filter);
-                close = ui.button("Close").clicked();
+                close = widgets::button(ui, "Close", ButtonKind::Secondary).clicked();
             });
             if self.rx.is_some() {
                 ui.spinner();
             }
             if let Some(error) = &self.error {
-                ui.colored_label(ui.visuals().error_fg_color, error);
+                ui.colored_label(theme::palette(ui).error, error);
             }
             let needle = self.filter.to_lowercase();
             let mut seen = HashSet::new();
             egui::ScrollArea::vertical()
-                .max_height(160.0)
+                .max_height(theme::XXL * 5.0)
                 .id_salt("procs")
                 .show(ui, |ui| {
                     for e in &self.procs {
@@ -262,33 +265,33 @@ impl GroupsView {
             .find(|g| Some(&g.id) == self.selected.as_ref());
         if ui.available_width() < SPLIT_MIN_WIDTH {
             // Narrow: list on top, editor below, instead of overflowing sideways.
-            self.list(ui, s, client, req);
-            ui.separator();
+            widgets::card(ui, |ui| self.list(ui, s, client, req));
+            ui.add_space(theme::MD);
             if let Some(g) = sel {
-                self.detail(ui, s, g, client, req);
+                widgets::card(ui, |ui| self.detail(ui, s, g, client, req));
             }
             return;
         }
         ui.horizontal_top(|ui| {
             ui.vertical(|ui| {
                 ui.set_width(LIST_WIDTH);
-                self.list(ui, s, client, req);
+                widgets::card(ui, |ui| self.list(ui, s, client, req));
             });
             ui.separator();
             ui.vertical(|ui| {
                 if let Some(g) = sel {
-                    self.detail(ui, s, g, client, req);
+                    widgets::card(ui, |ui| self.detail(ui, s, g, client, req));
                 }
             });
         });
     }
 
     fn list(&mut self, ui: &mut egui::Ui, s: &StateSnapshot, client: &Client, req: &mut Requests) {
-        ui.heading("Groups");
+        widgets::header(ui, "Groups", "");
         let groups = &s.config.groups;
         for (i, g) in groups.iter().enumerate() {
             let (up, down) = can_move(groups, i);
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.add_enabled(up, egui::Button::new("^")).clicked() {
                     let group_id = g.id.clone();
                     req.send(
@@ -320,7 +323,6 @@ impl GroupsView {
                     req.send(client, Request::SetGroupEnabled { group_id, enabled });
                 }
                 let on = Some(&g.id) == self.selected.as_ref();
-                let (text, color) = action_badge(s, &g.action);
                 // Leave room for the badge; long names are ellipsised.
                 let name_w = (ui.available_width() - 56.0).max(60.0);
                 let r = ui
@@ -332,12 +334,12 @@ impl GroupsView {
                 if r.on_hover_text(&g.name).clicked() {
                     self.selected = Some(g.id.clone());
                 }
-                ui.label(RichText::new(text).color(color).small());
+                action_badge(ui, s, &g.action);
             });
         }
-        ui.add_space(8.0);
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.new_name).desired_width(150.0));
+        ui.add_space(theme::SM);
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.new_name).desired_width(theme::XL * 6.25));
             let name = self.new_name.trim().to_string();
             if ui
                 .add_enabled(!name.is_empty(), egui::Button::new("Add group"))
@@ -358,15 +360,15 @@ impl GroupsView {
         client: &Client,
         req: &mut Requests,
     ) {
-        ui.heading(&g.name);
+        widgets::header(ui, &g.name, "");
         if g.catch_all {
             ui.label("Everything not matched above goes here.");
-            ui.add_space(6.0);
+            ui.add_space(theme::SM);
             action_switch(ui, s, g, client, req);
             return;
         }
-        ui.horizontal(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.rename).desired_width(180.0));
+        ui.horizontal_wrapped(|ui| {
+            ui.add(egui::TextEdit::singleline(&mut self.rename).desired_width(theme::XL * 7.5));
             let name = self.rename.trim().to_string();
             let changed = !name.is_empty() && name != g.name;
             if ui
@@ -377,22 +379,22 @@ impl GroupsView {
                 req.send(client, Request::RenameGroup { group_id, name });
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(theme::SM);
         action_switch(ui, s, g, client, req);
-        ui.add_space(6.0);
+        ui.add_space(theme::SM);
         if self.confirm_delete {
             ui.horizontal_wrapped(|ui| {
                 ui.label(format!("Delete '{}' and its rules?", g.name));
-                if ui.button("Yes, delete").clicked() {
+                if widgets::button(ui, "Yes, delete", ButtonKind::Danger).clicked() {
                     let group_id = g.id.clone();
                     req.send(client, Request::DeleteGroup { group_id });
                     self.confirm_delete = false;
                 }
-                if ui.button("Cancel").clicked() {
+                if widgets::button(ui, "Cancel", ButtonKind::Secondary).clicked() {
                     self.confirm_delete = false;
                 }
             });
-        } else if ui.button("Delete group").clicked() {
+        } else if widgets::button(ui, "Delete group", ButtonKind::Danger).clicked() {
             self.confirm_delete = true;
         }
         ui.separator();
@@ -400,9 +402,9 @@ impl GroupsView {
     }
 
     fn rules(&mut self, ui: &mut egui::Ui, g: &Group, client: &Client, req: &mut Requests) {
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             ui.heading("Rules");
-            if ui.button("Add rule").clicked() {
+            if widgets::button(ui, "Add rule", ButtonKind::Primary).clicked() {
                 self.open_editor(g, None, RuleForm::default());
             }
         });
@@ -471,7 +473,7 @@ impl GroupsView {
                 Err(oneshot::error::TryRecvError::Empty) => {}
             }
         }
-        ui.add_space(8.0);
+        ui.add_space(theme::SM);
         ui.separator();
         ui.strong(if ed.index.is_some() {
             "Edit rule"
@@ -502,9 +504,11 @@ impl GroupsView {
                         ui.selectable_value(&mut f.protocol, p, protocol_name(p));
                     }
                 });
-            ui.checkbox(&mut f.include_children, "Include child processes");
+            widgets::toggle_row(ui, &mut f.include_children, "Include child processes", "");
         });
-        if ui.button("Pick running app…").clicked() && ed.picking.is_none() {
+        if widgets::button(ui, "Pick running app…", ButtonKind::Secondary).clicked()
+            && ed.picking.is_none()
+        {
             ed.picking = Some(ProcPicker::new(client));
         }
         if let Some(p) = ed.picking.as_mut() {
@@ -522,16 +526,16 @@ impl GroupsView {
         }
         let rule = rule_from_form(&ed.form);
         let (mut save, mut cancel) = (false, false);
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let ready = !rule.is_empty() && ed.saving.is_none();
             save = ui.add_enabled(ready, egui::Button::new("Save")).clicked();
-            cancel = ui.button("Cancel").clicked();
+            cancel = widgets::button(ui, "Cancel", ButtonKind::Secondary).clicked();
             if ed.saving.is_some() {
                 ui.spinner();
             }
         });
         if let Some(e) = &ed.error {
-            ui.colored_label(ui.visuals().error_fg_color, e);
+            ui.colored_label(theme::palette(ui).error, e);
         }
         if save {
             match apply_edit(&g.rules, &ed.base, ed.index, rule) {

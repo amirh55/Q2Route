@@ -6,6 +6,7 @@ use q2route_core::ipc::StateSnapshot;
 use q2route_core::matchers::AppMatcher;
 
 use super::groups::ProcPicker;
+use crate::theme::{self, widgets, ButtonKind};
 use crate::{app::Requests, client::Client, file_dialog};
 
 pub fn pattern_key(app: &str) -> String {
@@ -86,15 +87,18 @@ impl AppRulesView {
         client: &Client,
         req: &mut Requests,
     ) {
-        ui.heading("App rules");
-        ui.weak("Rules apply to the app itself, not child processes. First matching enabled rule wins before groups.");
+        widgets::header(ui, "App rules", "Rules apply to the app itself, not child processes. First matching enabled rule wins before groups.");
         let Some(snap) = snap else { return };
         let ready = req.app_rules_ready() && client.connected();
-        let mut rules = req.app_rules().to_vec();
+        let mut rules = if client.is_preview() {
+            snap.config.app_rules.clone()
+        } else {
+            req.app_rules().to_vec()
+        };
         let mut changed = false;
         ui.add_enabled_ui(ready, |ui| {
             let mut app = None;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Add running process…").clicked() {
                     self.picking = Some(ProcPicker::new(client));
                 }
@@ -128,20 +132,19 @@ impl AppRulesView {
                 }
             }
             let mut remove = None;
-            egui::Grid::new("app_rules_table")
-                .striped(true)
-                .show(ui, |ui| {
+            ui.vertical(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.strong("On");
                     ui.strong("App");
                     ui.strong("Route");
-                    ui.label("");
-                    ui.end_row();
-                    for (i, rule) in rules.iter_mut().enumerate() {
+                });
+                for (i, rule) in rules.iter_mut().enumerate() {
+                    widgets::card(ui, |ui| {
                         let deleted = proxy_deleted(&snap.config, &rule.action);
                         ui.scope(|ui| {
                             if deleted {
                                 ui.visuals_mut().override_text_color =
-                                    Some(ui.visuals().error_fg_color);
+                                    Some(theme::palette(ui).error);
                             }
                             changed |= ui.checkbox(&mut rule.enabled, "").changed();
                         });
@@ -157,7 +160,7 @@ impl AppRulesView {
                         ui.scope(|ui| {
                             if deleted {
                                 ui.visuals_mut().override_text_color =
-                                    Some(ui.visuals().error_fg_color);
+                                    Some(theme::palette(ui).error);
                             }
                             ui.label(name).on_hover_text(&rule.app);
                         });
@@ -174,8 +177,14 @@ impl AppRulesView {
                         ui.scope(|ui| {
                             if deleted {
                                 ui.visuals_mut().override_text_color =
-                                    Some(ui.visuals().error_fg_color);
+                                    Some(theme::palette(ui).error);
                             }
+                            let route = match &rule.action {
+                                Action::Direct => q2route_core::decide::Route::Direct,
+                                Action::Block => q2route_core::decide::Route::Block,
+                                Action::Proxy(id) => q2route_core::decide::Route::Proxy(id.clone()),
+                            };
+                            widgets::route_badge(ui, &route, &label);
                             egui::ComboBox::from_id_salt(("app_route", i))
                                 .selected_text(label)
                                 .show_ui(ui, |ui| {
@@ -200,12 +209,13 @@ impl AppRulesView {
                                         .changed();
                                 });
                         });
-                        if ui.button("Remove").clicked() {
+                        if widgets::button(ui, "Remove", ButtonKind::Danger).clicked() {
                             remove = Some(i);
                         }
-                        ui.end_row();
-                    }
-                });
+                    });
+                    ui.add_space(theme::SM);
+                }
+            });
             if let Some(i) = remove {
                 rules.remove(i);
                 changed = true;
@@ -218,7 +228,7 @@ impl AppRulesView {
             ui.weak("Waiting for service state…");
         }
         if let Some(msg) = &self.message {
-            ui.colored_label(ui.visuals().error_fg_color, msg);
+            ui.colored_label(theme::palette(ui).error, msg);
         }
     }
 }
