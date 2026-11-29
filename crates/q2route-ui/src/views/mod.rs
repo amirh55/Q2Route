@@ -1,6 +1,7 @@
 //! Page views.
 
 pub mod app_rules;
+pub mod conn_groups;
 pub mod connections;
 pub mod dashboard;
 pub mod dns;

@@ -260,6 +260,22 @@ taskkill /F /IM q2route-service.exe
 Get-NetFirewallRule -DisplayName "Q2Route relay"
 ```
 
+## M15: connections by app
+
+Manual checks pending; no live application or service was launched during implementation.
+
+| # | Step | Expected | Result |
+|---|---|---|---|
+| G1 | Open Connections. | By app is selected by default; one collapsed parent per executable path and PID, with + marker, filename/full-path tooltip, PID, active/total counts, summed bytes, route or Mixed, and newest start time. | |
+| G2 | Click a parent, then click it again; try Expand all and Collapse all. | Marker changes + / -; indented connection rows use original columns; bulk controls affect all displayed parents. | |
+| G3 | Expand a process and wait through several refreshes. | Expanded state is preserved; new matching child rows appear without collapsing the process. | |
+| G4 | Search for a domain, then for the executable name. | Domain search shows only matching children/counts; executable search shows all matching process connections. Empty parents disappear. | |
+| G5 | Toggle Active only with recent ended connections present. | Ended children excluded when checked; parent counts/bytes/routes reflect only filtered children. | |
+| G6 | Right-click a parent and choose Block internet / Allow internet. | Existing M14 exact-path rule writer is used; Allow disables the rule, never forces Direct. Missing executable paths cannot be targeted. | |
+| G7 | Right-click an expanded child. | Existing Block/Allow and add-to-group/domain/IP menus still work. | |
+| G8 | Select All connections, navigate away and return; switch back. | Original flat virtualized list and menus remain available; session view choice and expansion state retained. | |
+| G9 | With a browser already open on many tabs, scroll collapsed and expanded lists and adjust filters. | Smooth scrolling; only visible fixed-height rows rendered; grouping reused between unchanged frames. No measured live performance claim until this check is recorded. | |
+
 ## M14: app rules
 
 Manual checks below are pending; they were not run against the live installation during development.
