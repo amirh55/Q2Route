@@ -11,11 +11,12 @@
 //! <https://learn.microsoft.com/en-us/windows/win32/fwp/basic-operation>
 //! <https://learn.microsoft.com/en-us/windows/win32/api/fwpmtypes/ns-fwpmtypes-fwpm_filter0>
 //!
-//! Provider intentionally has no serviceName: tying it to Q2Route auto-start would
-//! defeat protection with manual service startup. Microsoft object-management says
-//! such persistent providers load when BFE starts; FWPM_FILTER0's DISABLED remarks
-//! ambiguously say a missing serviceName disables provider filters. This conflict
-//! remains unverified: compilation/pure tests cannot establish boot enforcement.
+//! Persistent policy blocks outbound TCP/UDP only, not ICMP or inbound traffic.
+//! The provider is explicitly bound to serviceName Q2Route: boot protection requires
+//! the Q2Route service configured for automatic startup. Manual-service boot
+//! protection is not promised. Pure tests cannot establish boot enforcement.
+//! Existing unbound providers are recreated transactionally only when their owned
+//! filters/sublayer can be removed; foreign/dynamic dependencies abort and roll back.
 //! Native verification requires a disposable elevated VM, never ordinary tests.
 //! Do not activate this backend before CLI/UI/uninstall recovery has shipped.
 
@@ -35,6 +36,43 @@ pub trait Wfp: Send + Sync {
     fn install_blocks(&self, spec: &BlockSpec) -> Result<()>;
     fn remove_all(&self) -> Result<()>;
     fn open_permit(&self) -> Result<Box<dyn Permit>>;
+    /// Paths skipped during the latest installation attempt (deduplicated).
+    fn skipped_apps(&self) -> Vec<String> {
+        Vec::new()
+    }
+}
+
+fn app_resolution_succeeded(path: &str, status: u32, skipped: &mut Vec<String>) -> bool {
+    if status == 0 {
+        return true;
+    }
+    tracing::warn!(
+        path,
+        status,
+        "Skipping unresolved kill-switch application exception"
+    );
+    if !skipped.iter().any(|entry| entry == path) {
+        skipped.push(path.to_owned());
+    }
+    false
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum CleanupDisposition {
+    Done,
+    InUse,
+    Error(u32),
+}
+fn cleanup_disposition(status: u32, not_found: u32) -> CleanupDisposition {
+    match status {
+        0 => CleanupDisposition::Done,
+        status if status == not_found => CleanupDisposition::Done,
+        0x8032000a => CleanupDisposition::InUse, // FWP_E_IN_USE
+        status => CleanupDisposition::Error(status),
+    }
+}
+fn provider_needs_recreate(service_name: Option<&str>) -> bool {
+    service_name != Some("Q2Route")
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Family {
@@ -215,11 +253,28 @@ mod native {
     use windows::core::{PCWSTR, PWSTR};
     use windows::Win32::{Foundation::HANDLE, NetworkManagement::WindowsFilteringPlatform::*};
 
+    // NativeWfp remains a unit struct. Serialize installs and their diagnostics
+    // across every native handle, since they all manage the same provider.
+    static SKIPPED_APPS: Mutex<Vec<String>> = Mutex::new(Vec::new());
+
     fn check(status: u32) -> Result<()> {
         if status == 0 {
             Ok(())
         } else {
             Err(format!("WFP error 0x{status:08x}").into())
+        }
+    }
+    fn cleanup_object(status: u32, not_found: u32, object: &str) -> Result<()> {
+        match cleanup_disposition(status, not_found) {
+            CleanupDisposition::Done => Ok(()),
+            CleanupDisposition::InUse => {
+                tracing::warn!(
+                    object,
+                    "WFP object still in use; leaving dependencies and committing filter removals"
+                );
+                Ok(())
+            }
+            CleanupDisposition::Error(status) => check(status),
         }
     }
     struct Session(HANDLE);
@@ -350,7 +405,32 @@ mod native {
     }
     fn ensure_objects(session: &Session) -> Result<()> {
         let mut provider = PROVIDER_KEY;
+        let mut existing = Allocation::<FWPM_PROVIDER0>(std::ptr::null_mut());
+        unsafe {
+            let status = FwpmProviderGetByKey0(session.0, &provider, &mut existing.0);
+            if status != 0x80320005 {
+                check(status)?;
+                let service = (*existing.0).serviceName;
+                let name = if service.is_null() {
+                    None
+                } else {
+                    Some(service.to_string()?)
+                };
+                if provider_needs_recreate(name.as_deref()) {
+                    // No provider-set API exists in the Windows SDK. Recreate
+                    // inside the caller's transaction; IN_USE here is fatal so
+                    // any external dependencies leave the original policy intact.
+                    delete_filters(session)?;
+                    let status = FwpmSubLayerDeleteByKey0(session.0, &SUBLAYER_KEY);
+                    if status != 0x80320007 {
+                        check(status)?;
+                    }
+                    check(FwpmProviderDeleteByKey0(session.0, &provider))?;
+                }
+            }
+        }
         let mut name: Vec<u16> = "Q2Route kill switch\0".encode_utf16().collect();
+        let mut service_name: Vec<u16> = "Q2Route\0".encode_utf16().collect();
         let display = FWPM_DISPLAY_DATA0 {
             name: PWSTR(name.as_mut_ptr()),
             ..Default::default()
@@ -359,6 +439,7 @@ mod native {
             providerKey: provider,
             displayData: display,
             flags: FWPM_PROVIDER_FLAG_PERSISTENT,
+            serviceName: PWSTR(service_name.as_mut_ptr()),
             ..Default::default()
         };
         let s = FWPM_SUBLAYER0 {
@@ -401,7 +482,12 @@ mod native {
         condition
     }
 
-    fn add_rule(session: &Session, rule: &Rule, dynamic: bool) -> Result<()> {
+    fn add_rule(
+        session: &Session,
+        rule: &Rule,
+        dynamic: bool,
+        skipped: &mut Vec<String>,
+    ) -> Result<()> {
         let mut conditions = Vec::new();
         if let Some(protocol) = rule.protocol {
             conditions.push(scalar(
@@ -463,11 +549,14 @@ mod native {
             }
             RuleKind::App(path) => {
                 if path.contains('\0') {
-                    return Err("application path contains NUL".into());
+                    app_resolution_succeeded(path, 87, skipped); // ERROR_INVALID_PARAMETER
+                    return Ok(());
                 }
                 let wide: Vec<u16> = path.encode_utf16().chain(Some(0)).collect();
-                unsafe {
-                    check(FwpmGetAppIdFromFileName0(PCWSTR(wide.as_ptr()), &mut app.0))?;
+                let status =
+                    unsafe { FwpmGetAppIdFromFileName0(PCWSTR(wide.as_ptr()), &mut app.0) };
+                if !app_resolution_succeeded(path, status, skipped) {
+                    return Ok(());
                 }
                 let mut c = FWPM_FILTER_CONDITION0 {
                     fieldKey: FWPM_CONDITION_ALE_APP_ID,
@@ -518,13 +607,18 @@ mod native {
     }
     impl Permit for NativePermit {}
     impl Wfp for NativeWfp {
+        fn skipped_apps(&self) -> Vec<String> {
+            SKIPPED_APPS.lock().unwrap().clone()
+        }
         fn install_blocks(&self, spec: &BlockSpec) -> Result<()> {
+            let mut skipped = SKIPPED_APPS.lock().unwrap();
+            skipped.clear();
             let session = Session::open(false)?;
             session.transaction(|| {
                 ensure_objects(&session)?;
                 delete_filters(&session)?;
                 for rule in &spec.rules {
-                    add_rule(&session, rule, false)?;
+                    add_rule(&session, rule, false, &mut skipped)?;
                 }
                 Ok(())
             })
@@ -535,13 +629,9 @@ mod native {
                 delete_filters(&session)?;
                 unsafe {
                     let status = FwpmSubLayerDeleteByKey0(session.0, &SUBLAYER_KEY);
-                    if status != 0x80320007 {
-                        check(status)?;
-                    } // FWP_E_SUBLAYER_NOT_FOUND
+                    cleanup_object(status, 0x80320007, "sublayer")?;
                     let status = FwpmProviderDeleteByKey0(session.0, &PROVIDER_KEY);
-                    if status != 0x80320005 {
-                        check(status)?;
-                    } // FWP_E_PROVIDER_NOT_FOUND
+                    cleanup_object(status, 0x80320005, "provider")?;
                 }
                 Ok(())
             })
@@ -561,6 +651,7 @@ mod native {
                             weight: ROUTING_WEIGHT,
                         },
                         true,
+                        &mut Vec::new(),
                     )?;
                 }
                 Ok(())
@@ -717,6 +808,60 @@ mod tests {
         assert_eq!(fake.active_permits(), 1);
         drop(fake);
         drop(guard); // Guard owns state independently of the backend lifetime.
+    }
+
+    #[test]
+    fn missing_app_skips_only_its_rules_and_keeps_block_policy() {
+        let missing = r"C:\missing\proxy.exe";
+        let spec = BlockSpec::from_settings(&settings(false, vec![missing.into()]));
+        let mut skipped = Vec::new();
+        let installed: Vec<_> = spec
+            .rules
+            .iter()
+            .filter(|rule| match &rule.kind {
+                RuleKind::App(path) => app_resolution_succeeded(path, 2, &mut skipped),
+                _ => true,
+            })
+            .collect();
+        assert_eq!(skipped, vec![missing.to_string()]);
+        assert!(!installed
+            .iter()
+            .any(|rule| matches!(rule.kind, RuleKind::App(_))));
+        assert_eq!(
+            installed
+                .iter()
+                .filter(|rule| rule.kind == RuleKind::Block)
+                .count(),
+            6
+        );
+        assert!(app_resolution_succeeded(r"C:\present.exe", 0, &mut skipped));
+        assert!(FakeWfp::default().skipped_apps().is_empty());
+    }
+
+    #[test]
+    fn cleanup_in_use_is_tolerated_but_unexpected_failures_abort() {
+        for not_found in [0x80320007, 0x80320005] {
+            assert_eq!(cleanup_disposition(0, not_found), CleanupDisposition::Done);
+            assert_eq!(
+                cleanup_disposition(not_found, not_found),
+                CleanupDisposition::Done
+            );
+            assert_eq!(
+                cleanup_disposition(0x8032000a, not_found),
+                CleanupDisposition::InUse
+            );
+            assert_eq!(
+                cleanup_disposition(5, not_found),
+                CleanupDisposition::Error(5)
+            );
+        }
+    }
+
+    #[test]
+    fn provider_requires_q2route_service_binding() {
+        assert!(provider_needs_recreate(None));
+        assert!(provider_needs_recreate(Some("Other")));
+        assert!(!provider_needs_recreate(Some("Q2Route")));
     }
 
     #[test]
