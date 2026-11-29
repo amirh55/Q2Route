@@ -319,16 +319,11 @@ fn parent_row(
         String::new(),
         route,
         String::new(),
-        "Newest start".into(),
+        String::new(),
         human_bytes(g.up),
         human_bytes(g.down),
-        // Milliseconds since Unix epoch, formatted as UTC clock with full value in tooltip.
-        format!(
-            "{:02}:{:02}:{:02} UTC",
-            g.newest_ms / 3_600_000 % 24,
-            g.newest_ms / 60_000 % 60,
-            g.newest_ms / 1000 % 60
-        ),
+        // Same unit as the children's Duration column: age of the newest connection.
+        duration_label(now_ms().saturating_sub(g.newest_ms)),
     ];
     let inner = ui.horizontal(|ui| {
         for (i, (text, width)) in cells.into_iter().zip(COLS).enumerate() {
@@ -339,8 +334,7 @@ fn parent_row(
             if i == 0 {
                 response.on_hover_text(&g.exe_path);
             } else if i == 9 {
-                response
-                    .on_hover_text(format!("Newest start: {} ms since Unix epoch", g.newest_ms));
+                response.on_hover_text("Time since this app's newest connection started");
             }
         }
     });
