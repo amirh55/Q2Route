@@ -8,6 +8,98 @@ use q2route_core::ipc::{Request, Response};
 use q2route_service::engine::Engine;
 use q2route_service::ipc_server::Control;
 
+#[tokio::test]
+async fn kill_switch_ipc_persists_and_reports_installed_blocks() {
+    let path = temp_config("kill-switch");
+    let engine = Engine::new(path.clone()).unwrap();
+    assert!(!engine.snapshot().kill_switch_active);
+    let request = || Request::SetKillSwitch {
+        enabled: true,
+        allow_lan: true,
+        apps: vec![r"C:\Apps\proxy.exe".into()],
+    };
+    assert_eq!(engine.handle(request()).await, Response::Ok);
+    assert_eq!(engine.handle(request()).await, Response::Ok);
+    assert!(engine.snapshot().kill_switch_active);
+    assert!(Config::load(&path).unwrap().settings.kill_switch);
+    assert_eq!(engine.handle(Request::Start).await, Response::Ok);
+    assert!(!engine.snapshot().kill_switch_active);
+    assert_eq!(engine.handle(Request::Stop).await, Response::Ok);
+    assert!(engine.snapshot().kill_switch_active);
+    assert_eq!(
+        engine
+            .handle(Request::SetKillSwitch {
+                enabled: false,
+                allow_lan: true,
+                apps: vec![],
+            })
+            .await,
+        Response::Ok
+    );
+    assert!(!engine.snapshot().kill_switch_active);
+}
+
+#[tokio::test]
+async fn kill_switch_failures_and_guard_lifetime_are_safe() {
+    use q2route_service::kill_switch::FakeWfp;
+    use std::sync::Arc;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let fake = Arc::new(FakeWfp::default());
+    let engine = Engine::with_wfp(path.clone(), fake.clone()).unwrap();
+    let set = |enabled| Request::SetKillSwitch {
+        enabled,
+        allow_lan: false,
+        apps: vec![],
+    };
+    fake.fail_next("install denied");
+    assert!(matches!(engine.handle(set(true)).await, Response::Error(_)));
+    assert!(!engine.snapshot().config.settings.kill_switch);
+    assert!(!engine.snapshot().kill_switch_active);
+    assert_eq!(engine.handle(set(true)).await, Response::Ok);
+    fake.fail_next("permit denied");
+    assert!(matches!(
+        engine.handle(Request::Start).await,
+        Response::Error(_)
+    ));
+    assert!(!engine.is_running());
+    assert!(engine.snapshot().kill_switch_active);
+    assert_eq!(fake.active_permits(), 0);
+    for _ in 0..2 {
+        assert_eq!(engine.handle(Request::Start).await, Response::Ok);
+        assert_eq!(engine.handle(Request::Start).await, Response::Ok);
+        assert_eq!(fake.active_permits(), 1);
+        assert_eq!(engine.handle(Request::Stop).await, Response::Ok);
+        assert_eq!(fake.active_permits(), 0);
+    }
+    fake.fail_next("remove denied");
+    assert!(matches!(
+        engine.handle(set(false)).await,
+        Response::Error(_)
+    ));
+    assert!(engine.snapshot().kill_switch_active);
+    assert!(Config::load(&path).unwrap().settings.kill_switch);
+    // Failed persistence must roll native state back as well as memory.
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(matches!(
+        engine.handle(set(false)).await,
+        Response::Error(_)
+    ));
+    assert!(engine.snapshot().config.settings.kill_switch);
+    assert!(fake.installed().is_some());
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(engine.handle(Request::Start).await, Response::Ok);
+    drop(engine);
+    assert_eq!(fake.active_permits(), 0);
+    // Persistent blocks survive engine loss and are installed on startup.
+    let mut cfg = Config::seed();
+    cfg.settings.kill_switch = true;
+    cfg.save(&path).unwrap();
+    let restarted = Engine::with_wfp(path, fake.clone()).unwrap();
+    assert!(restarted.snapshot().kill_switch_active);
+}
+
 fn temp_config(test: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("q2route-engine-{}-{test}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
