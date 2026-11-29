@@ -42,6 +42,7 @@ async fn roundtrip_over_duplex() {
 async fn server_msgs_roundtrip() {
     let snap = StateSnapshot {
         running: true,
+        kill_switch_active: true,
         config: Config::seed(),
         groups: HashMap::from([(
             "g".to_string(),
@@ -119,6 +120,46 @@ async fn app_rules_ipc_roundtrip() {
         write_msg(&mut a, &request).await.unwrap();
         assert_eq!(read_msg::<_, Request>(&mut b).await.unwrap(), request);
     }
+}
+
+#[tokio::test]
+async fn kill_switch_request_wire_roundtrip() {
+    for (enabled, allow_lan, apps) in [
+        (false, true, vec![]),
+        (true, false, vec![r"C:\Proxy\proxy.exe".to_string()]),
+    ] {
+        let request = Request::SetKillSwitch {
+            enabled,
+            allow_lan,
+            apps: apps.clone(),
+        };
+        assert_eq!(
+            serde_json::to_value(&request).unwrap(),
+            serde_json::json!({
+                "SetKillSwitch": { "enabled": enabled, "allow_lan": allow_lan, "apps": apps }
+            })
+        );
+        let (mut a, mut b) = duplex(4096);
+        write_msg(&mut a, &request).await.unwrap();
+        assert_eq!(read_msg::<_, Request>(&mut b).await.unwrap(), request);
+    }
+}
+
+#[test]
+fn legacy_snapshot_defaults_kill_switch_inactive() {
+    let legacy = serde_json::json!({
+        "running": false, "config": Config::seed(), "groups": {},
+        "proxy_up": {}, "total_up_bps": 0, "total_down_bps": 0
+    });
+    let mut snapshot: StateSnapshot = serde_json::from_value(legacy).unwrap();
+    assert!(!snapshot.kill_switch_active);
+    snapshot.kill_switch_active = true;
+    let value = serde_json::to_value(&snapshot).unwrap();
+    assert_eq!(value["kill_switch_active"], true);
+    assert_eq!(
+        serde_json::from_value::<StateSnapshot>(value).unwrap(),
+        snapshot
+    );
 }
 
 #[test]
@@ -240,6 +281,7 @@ fn set_dns_and_flush_roundtrip() {
 fn snapshot_without_proxy_servers_decodes() {
     let snap = StateSnapshot {
         running: false,
+        kill_switch_active: false,
         config: Config::seed(),
         groups: HashMap::new(),
         proxy_up: HashMap::new(),

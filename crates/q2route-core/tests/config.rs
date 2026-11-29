@@ -1,6 +1,65 @@
 use q2route_core::*;
 
 #[test]
+fn kill_switch_defaults_and_legacy_config() {
+    let seed = Config::seed();
+    assert!(!seed.settings.kill_switch);
+    assert!(seed.settings.kill_switch_allow_lan);
+    assert!(seed.settings.kill_switch_apps.is_empty());
+    let mut legacy = toml::Value::try_from(&seed).unwrap();
+    let settings = legacy["settings"].as_table_mut().unwrap();
+    for key in ["kill_switch", "kill_switch_allow_lan", "kill_switch_apps"] {
+        settings.remove(key);
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("legacy.toml");
+    std::fs::write(&path, toml::to_string(&legacy).unwrap()).unwrap();
+    assert_eq!(Config::load(&path).unwrap(), seed);
+    let settings: Settings = toml::from_str("").unwrap();
+    assert_eq!(settings, Settings::default());
+}
+
+#[test]
+fn kill_switch_settings_roundtrip() {
+    let mut config = Config::seed();
+    config.settings.kill_switch = true;
+    config.settings.kill_switch_allow_lan = false;
+    config.settings.kill_switch_apps = vec![r"C:\Program Files\Proxy\proxy.EXE".into()];
+    let text = toml::to_string(&config).unwrap();
+    assert_eq!(Config::parse(&text).unwrap(), config);
+}
+
+#[test]
+fn kill_switch_apps_require_absolute_executable_paths_without_nul() {
+    let mut config = Config::seed();
+    for path in [
+        r"Z:\Nonexistent\proxy.exe",
+        "C:/Nonexistent/proxy.EXE",
+        r"\\nonexistent\share\proxy.exe",
+    ] {
+        config.settings.kill_switch_apps = vec![path.into()];
+        config.validate().unwrap();
+    }
+    for path in [
+        "",
+        "proxy.exe",
+        r".\proxy.exe",
+        r"C:proxy.exe",
+        r"\proxy.exe",
+        r"C:\proxy.dll",
+        r"C:\proxy.exe\",
+        "C:\\proxy\0.exe",
+    ] {
+        config.settings.kill_switch_apps = vec![path.into()];
+        for enabled in [false, true] {
+            config.settings.kill_switch = enabled;
+            let error = config.validate().unwrap_err().to_string();
+            assert!(error.contains("kill-switch"), "{path:?}: {error}");
+        }
+    }
+}
+
+#[test]
 fn seed_matches_spec() {
     let c = Config::seed();
     let g: Vec<_> = c
