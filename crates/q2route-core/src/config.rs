@@ -479,6 +479,12 @@ impl Config {
         Config::parse_migrated(s).map(|(c, _)| c)
     }
 
+    /// Explicit backup serialization, not a persistence API. Call `redacted`
+    /// first unless the user explicitly requested passwords in their backup.
+    pub fn to_string(&self) -> Result<String, ConfigError> {
+        Ok(toml::to_string_pretty(self)?)
+    }
+
     fn parse_migrated(s: &str) -> Result<(Config, bool), ConfigError> {
         let mut c: Config = toml::from_str(s)?;
         // Migrate first: it drops entries older versions accepted

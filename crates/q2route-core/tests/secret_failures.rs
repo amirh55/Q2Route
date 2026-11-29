@@ -13,6 +13,17 @@ impl SecretCodec for Refuse {
 }
 
 #[test]
+fn explicit_backup_text_retains_plaintext_and_redacted_backup_has_no_secrets() {
+    let mut config = Config::seed();
+    config.proxies[0].password = Some("hunter2".into());
+    let text = config.to_string().unwrap();
+    assert_eq!(Config::parse(&text).unwrap().proxies[0].password.as_deref(), Some("hunter2"));
+    let text = config.redacted().to_string().unwrap();
+    assert!(!text.contains("hunter2"));
+    assert!(!text.contains("password_enc"));
+}
+
+#[test]
 fn sealing_failure_does_not_touch_destination_or_leak_codec_error() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.toml");
