@@ -25,11 +25,13 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use q2route_core::config::{Config, ProfileId, ProxyKind, ProxyProfile};
-use q2route_core::dns::{answers, parse_query, refused, response_id, truncated, with_id};
+use q2route_core::dns::{
+    answers, build_query, parse_query, refused, response_id, truncated, with_id,
+};
 use q2route_core::ipc::Event;
 use q2route_core::matchers::DomainPattern;
-use q2route_core::proxy::{decode_udp, encode_udp, udp_associate};
-use tokio::io::AsyncReadExt;
+use q2route_core::proxy::{connect_via, decode_udp, encode_udp, udp_associate, Target};
+use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::UdpSocket;
 use tokio::sync::mpsc;
 use tokio::time::{sleep_until, Instant};
@@ -381,20 +383,9 @@ impl ProfileTask {
         }
         let id = self.profile.clone();
         self.tried = Some(p.clone());
-        let up = if p.kind != ProxyKind::Socks5 {
-            Err(("UDP needs a SOCKS5 proxy".to_string(), false))
-        } else {
-            match udp_associate(&p, ASSOCIATE_TIMEOUT).await {
-                Ok(a) => match bind_relay_socket(&a).await {
-                    Ok(sock) => Ok(Upstream {
-                        control: a.control,
-                        sock,
-                    }),
-                    Err(e) => Err((e.to_string(), false)),
-                },
-                Err(e) => Err((e.to_string(), e.is_proxy_down())),
-            }
-        };
+        let up = open_udp_upstream(&p, ASSOCIATE_TIMEOUT)
+            .await
+            .map(|(control, sock)| Upstream { control, sock });
         match up {
             Ok(u) => {
                 self.up = Some(u);
@@ -565,3 +556,100 @@ impl ProfileTask {
 
 #[cfg(test)]
 mod tests;
+
+/// Opens a SOCKS5 UDP association and binds the local relay socket for `p`.
+pub(crate) async fn open_udp_upstream(
+    p: &ProxyProfile,
+    timeout: Duration,
+) -> Result<(tokio::net::TcpStream, UdpSocket), (String, bool)> {
+    if p.kind != ProxyKind::Socks5 {
+        return Err(("UDP needs a SOCKS5 proxy".to_string(), false));
+    }
+    match udp_associate(p, timeout).await {
+        Ok(a) => match bind_relay_socket(&a).await {
+            Ok(sock) => Ok((a.control, sock)),
+            Err(e) => Err((e.to_string(), false)),
+        },
+        Err(e) => Err((e.to_string(), e.is_proxy_down())),
+    }
+}
+
+/// Resolves `name` (A record) through `p` to `resolver`, never touching the
+/// local/ISP resolver. Uses SOCKS5 UDP associate when available, falling back to
+/// DNS-over-TCP through `connect_via` on TC=1 or non-SOCKS5 profiles.
+pub(crate) async fn resolve_via_proxy(
+    p: &ProxyProfile,
+    resolver: SocketAddr,
+    name: &str,
+    timeout: Duration,
+) -> Result<Vec<IpAddr>, String> {
+    let query = build_query(1, name, 1).ok_or_else(|| format!("invalid DNS name '{name}'"))?;
+    if p.kind == ProxyKind::Socks5 {
+        let (_ctl, sock) = open_udp_upstream(p, timeout)
+            .await
+            .map_err(|(e, _)| e)?;
+        sock.send(&encode_udp(resolver, &query))
+            .await
+            .map_err(|e| format!("proxied DNS send failed: {e}"))?;
+        let mut buf = vec![0u8; RECV_BUF];
+        let n = tokio::time::timeout(timeout, sock.recv(&mut buf))
+            .await
+            .map_err(|_| "proxied DNS timed out".to_string())?
+            .map_err(|e| format!("proxied DNS recv failed: {e}"))?;
+        let (_, msg) =
+            decode_udp(&buf[..n]).ok_or_else(|| "invalid SOCKS5 UDP DNS reply".to_string())?;
+        if response_id(msg) != Some(1) {
+            return Err("mismatched DNS transaction id".into());
+        }
+        if msg.get(2).is_some_and(|b| b & 0x02 != 0) {
+            return resolve_via_proxy_tcp(p, resolver, &query, timeout).await;
+        }
+        let (_, ips) = answers(msg);
+        return Ok(dedup_ips(ips.into_iter().map(|(ip, _)| ip)));
+    }
+    resolve_via_proxy_tcp(p, resolver, &query, timeout).await
+}
+
+async fn resolve_via_proxy_tcp(
+    p: &ProxyProfile,
+    resolver: SocketAddr,
+    query: &[u8],
+    timeout: Duration,
+) -> Result<Vec<IpAddr>, String> {
+    let mut s = connect_via(p, &Target::Ip(resolver), timeout)
+        .await
+        .map_err(|e| e.to_string())?;
+    let len = u16::try_from(query.len()).map_err(|_| "DNS query too large".to_string())?;
+    let mut frame = Vec::with_capacity(2 + query.len());
+    frame.extend_from_slice(&len.to_be_bytes());
+    frame.extend_from_slice(query);
+    tokio::time::timeout(timeout, async {
+        s.write_all(&frame).await?;
+        let mut hdr = [0u8; 2];
+        s.read_exact(&mut hdr).await?;
+        let rlen = u16::from_be_bytes(hdr) as usize;
+        let mut resp = vec![0u8; rlen];
+        s.read_exact(&mut resp).await?;
+        Ok::<Vec<u8>, std::io::Error>(resp)
+    })
+    .await
+    .map_err(|_| "proxied TCP DNS timed out".to_string())?
+    .map_err(|e| format!("proxied TCP DNS failed: {e}"))
+    .and_then(|resp| {
+        if response_id(&resp) != Some(1) {
+            return Err("mismatched DNS transaction id".into());
+        }
+        let (_, ips) = answers(&resp);
+        Ok(dedup_ips(ips.into_iter().map(|(ip, _)| ip)))
+    })
+}
+
+fn dedup_ips(ips: impl IntoIterator<Item = IpAddr>) -> Vec<IpAddr> {
+    let mut out = Vec::new();
+    for ip in ips {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    out
+}

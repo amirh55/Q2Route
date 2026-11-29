@@ -227,3 +227,26 @@ pub fn is_doh_host(name: &str) -> bool {
     let n = name.strip_suffix('.').unwrap_or(name);
     DOH_HOSTS.iter().any(|h| h.eq_ignore_ascii_case(n))
 }
+
+/// Builds a standard recursive DNS query packet for `(name, qtype)`.
+pub fn build_query(id: u16, name: &str, qtype: u16) -> Option<Vec<u8>> {
+    let name = name.trim_end_matches('.');
+    if name.is_empty() || name.len() > 253 {
+        return None;
+    }
+    let mut m = Vec::with_capacity(18 + name.len());
+    m.extend_from_slice(&id.to_be_bytes());
+    m.extend_from_slice(&[0x01, 0x00, 0, 1, 0, 0, 0, 0, 0, 0]);
+    for label in name.split('.') {
+        let bytes = label.as_bytes();
+        if bytes.is_empty() || bytes.len() > 63 {
+            return None;
+        }
+        m.push(bytes.len() as u8);
+        m.extend_from_slice(bytes);
+    }
+    m.push(0);
+    m.extend_from_slice(&qtype.to_be_bytes());
+    m.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    Some(m)
+}
