@@ -33,6 +33,13 @@ impl SecretCodec for DpapiCodec {
         Ok(format!("dpapi:{}", encode_base64(output.bytes())))
     }
 
+    fn validate_sealed(&self, sealed: &str) -> bool {
+        sealed
+            .strip_prefix("dpapi:")
+            .and_then(|encoded| decode_base64(encoded).ok())
+            .is_some_and(|bytes| valid_dpapi_envelope(&bytes).is_some())
+    }
+
     fn open(&self, sealed: &str) -> Result<String, String> {
         let encoded = sealed
             .strip_prefix("dpapi:")
@@ -41,6 +48,64 @@ impl SecretCodec for DpapiCodec {
         let plain = unprotect(&encrypted, ENTROPY)?;
         String::from_utf8(plain).map_err(|_| "DPAPI plaintext is not UTF-8".to_string())
     }
+}
+
+/// Parse the serialized DPAPI blob without consulting this account's keys.
+/// Length-prefixed fields must consume the entire blob. This is structural
+/// validation, not authentication: foreign keys/entropy remain recoverable.
+fn valid_dpapi_envelope(mut bytes: &[u8]) -> Option<()> {
+    fn take<'a>(bytes: &mut &'a [u8], len: usize) -> Option<&'a [u8]> {
+        let (field, rest) = bytes.split_at_checked(len)?;
+        *bytes = rest;
+        Some(field)
+    }
+    fn word(bytes: &mut &[u8]) -> Option<u32> {
+        Some(u32::from_le_bytes(take(bytes, 4)?.try_into().ok()?))
+    }
+    fn field<'a>(bytes: &mut &'a [u8]) -> Option<&'a [u8]> {
+        let len = usize::try_from(word(bytes)?).ok()?;
+        take(bytes, len)
+    }
+    const PROVIDER: &[u8] = &[
+        0xD0, 0x8C, 0x9D, 0xDF, 0x01, 0x15, 0xD1, 0x11, 0x8C, 0x7A, 0x00, 0xC0, 0x4F, 0xC2, 0x97,
+        0xEB,
+    ];
+    if word(&mut bytes)? != 1 || take(&mut bytes, 16)? != PROVIDER || word(&mut bytes)? != 1 {
+        return None;
+    }
+    take(&mut bytes, 16)?; // Master-key GUID, possibly from another machine.
+    word(&mut bytes)?; // Protection flags.
+    if !field(&mut bytes)?.len().is_multiple_of(2) {
+        // UTF-16 description.
+        return None;
+    }
+    let cipher = word(&mut bytes)?;
+    let cipher_bits = word(&mut bytes)?;
+    let block_len = match (cipher, cipher_bits) {
+        (0x6603, 192) => 8, // CALG_3DES (legacy Windows).
+        (0x660E, 128) | (0x660F, 192) | (0x6610, 256) => 16, // AES.
+        _ => return None,
+    };
+    if field(&mut bytes)?.is_empty() {
+        return None;
+    } // Salt.
+    field(&mut bytes)?; // Optional strong-key material.
+    let hash = word(&mut bytes)?;
+    let hash_bits = word(&mut bytes)?;
+    match (hash, hash_bits) {
+        (0x8004, 160) | (0x800C, 256) | (0x800D, 384) | (0x800E, 512) => {}
+        _ => return None,
+    }
+    field(&mut bytes)?; // Optional HMAC material.
+    let ciphertext = field(&mut bytes)?;
+    if ciphertext.is_empty() || !ciphertext.len().is_multiple_of(block_len) {
+        return None;
+    }
+    if field(&mut bytes)?.is_empty() || !bytes.is_empty() {
+        // Signature.
+        return None;
+    }
+    Some(())
 }
 
 fn input_blob(bytes: &[u8]) -> Result<CRYPT_INTEGER_BLOB, String> {
@@ -176,6 +241,64 @@ mod tests {
         let sealed = DpapiCodec.seal("hunter2").unwrap();
         let encrypted = decode_base64(sealed.strip_prefix("dpapi:").unwrap()).unwrap();
         assert!(unprotect(&encrypted, b"Q2Route deliberately wrong test entropy").is_err());
+    }
+
+    #[test]
+    fn sealed_validation_rejects_non_dpapi_and_truncated_envelopes() {
+        for invalid in [
+            "",
+            "plaintext",
+            "dpapi:",
+            "dpapi:Zg==",
+            "dpapi:!!!!",
+            "dpapi:Zh==",
+        ] {
+            assert!(!DpapiCodec.validate_sealed(invalid), "accepted {invalid:?}");
+        }
+        let sealed = DpapiCodec.seal("validation-test").unwrap();
+        assert!(DpapiCodec.validate_sealed(&sealed));
+        let bytes = decode_base64(sealed.strip_prefix("dpapi:").unwrap()).unwrap();
+        for end in 0..bytes.len() {
+            assert!(!DpapiCodec.validate_sealed(&format!("dpapi:{}", encode_base64(&bytes[..end]))));
+        }
+        let mut trailing = bytes.clone();
+        trailing.push(0);
+        assert!(!DpapiCodec.validate_sealed(&format!("dpapi:{}", encode_base64(&trailing))));
+        for offset in [0, 4, 20, 44] {
+            let mut corrupt = bytes.clone();
+            corrupt[offset..offset + 4].copy_from_slice(&u32::MAX.to_le_bytes());
+            assert!(!DpapiCodec.validate_sealed(&format!("dpapi:{}", encode_base64(&corrupt))));
+        }
+    }
+
+    #[test]
+    fn sealed_validation_preserves_unavailable_keys_and_wrong_entropy() {
+        let input = input_blob(b"foreign-entropy-secret").unwrap();
+        let entropy = input_blob(b"different application entropy").unwrap();
+        let mut output = LocalBlob::default();
+        // SAFETY: input and entropy borrow live slices; output owns the allocation.
+        unsafe {
+            CryptProtectData(
+                &input,
+                None,
+                Some(&entropy),
+                None,
+                None,
+                CRYPTPROTECT_UI_FORBIDDEN,
+                &mut output.0,
+            )
+        }
+        .unwrap();
+        let sealed = format!("dpapi:{}", encode_base64(output.bytes()));
+        assert!(DpapiCodec.open(&sealed).is_err());
+        assert!(DpapiCodec.validate_sealed(&sealed));
+        // A foreign machine/account has an unavailable master-key GUID. Envelope
+        // validation must not require decrypting with this account's key ring.
+        let mut foreign = output.bytes().to_vec();
+        foreign[24..40].fill(0xA5);
+        let sealed = format!("dpapi:{}", encode_base64(&foreign));
+        assert!(DpapiCodec.open(&sealed).is_err());
+        assert!(DpapiCodec.validate_sealed(&sealed));
     }
 
     #[test]

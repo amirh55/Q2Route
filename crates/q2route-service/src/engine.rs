@@ -302,10 +302,19 @@ fn load_protected(path: &std::path::Path, codec: &dyn SecretCodec) -> Result<Con
     backup.push(".bak");
     let backup = PathBuf::from(backup);
     if backup.try_exists()? {
-        let old = Config::load_with(&backup, codec)?;
-        warn_unreadable(&old);
-        if old.needs_secret_migration() {
-            old.save_with(&backup, codec)?;
+        match Config::load_with(&backup, codec) {
+            Ok(old) => {
+                warn_unreadable(&old);
+                if old.needs_secret_migration() {
+                    old.save_with(&backup, codec)?;
+                }
+            }
+            Err(ConfigError::Parse(_) | ConfigError::Invalid(_)) => {
+                // Invalid legacy backups can still contain plaintext. Do not
+                // retain them or let them disable a valid primary config.
+                std::fs::remove_file(&backup)?;
+            }
+            Err(error) => return Err(error.into()),
         }
     }
     Ok(cfg)
@@ -743,6 +752,14 @@ impl Inner {
     /// one of the same id.
     async fn import_config(&self, new: Config) -> Response {
         let mut new = new;
+        if new
+            .proxies
+            .iter()
+            .filter_map(|p| p.password_enc.as_deref())
+            .any(|sealed| !self.codec.validate_sealed(sealed))
+        {
+            return Response::Error("invalid protected secret format".into());
+        }
         new.migrate();
         let clear: Vec<_> = new.proxies.iter().map(|p| p.clear_password).collect();
         new.open_secrets(self.codec.as_ref());
@@ -866,7 +883,18 @@ impl Inner {
                     .await
                     .unwrap_or_default(),
             ),
-            Request::UpsertProxy(p) => self.apply(|c| c.upsert_proxy(p)).await,
+            Request::UpsertProxy(mut p) => {
+                if p.password_enc.is_some() {
+                    return Response::Error(
+                        "UpsertProxy does not accept protected passwords".into(),
+                    );
+                }
+                // Runtime status belongs to the service, never to IPC callers.
+                // upsert_proxy restores existing trusted secret state by id.
+                p.has_password = false;
+                p.password_unreadable = false;
+                self.apply(|c| c.upsert_proxy(p)).await
+            }
             Request::DeleteProxy { id } => self.apply(|c| c.delete_proxy(&id)).await,
             Request::TestProxy { id } => {
                 let profile = self

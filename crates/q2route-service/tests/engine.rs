@@ -15,10 +15,16 @@ impl q2route_core::config::SecretCodec for FakeCodec {
         Ok(format!("fake:{}", plain.chars().rev().collect::<String>()))
     }
     fn open(&self, sealed: &str) -> Result<String, String> {
+        if sealed == "fake:unreadable" {
+            return Err("unavailable test key".into());
+        }
         sealed
             .strip_prefix("fake:")
             .map(|s| s.chars().rev().collect())
             .ok_or_else(|| "unreadable test blob".into())
+    }
+    fn validate_sealed(&self, sealed: &str) -> bool {
+        sealed.starts_with("fake:")
     }
 }
 
@@ -99,6 +105,126 @@ async fn secret_snapshot_upsert_and_explicit_export() {
     );
 }
 
+#[tokio::test]
+async fn upsert_rejects_client_ciphertext_without_changing_disk_or_snapshot() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let engine = test_engine(path.clone()).unwrap();
+    let before = engine.snapshot().config;
+    let disk = std::fs::read(&path).unwrap();
+    for existing in [true, false] {
+        for clear in [true, false] {
+            let mut proxy = before.proxies[0].clone();
+            if !existing {
+                proxy.id = "client-injected".into();
+            }
+            proxy.password_enc = Some(FakeCodec.seal("client-secret").unwrap());
+            proxy.clear_password = clear;
+            assert!(matches!(
+                engine.handle(Request::UpsertProxy(proxy)).await,
+                Response::Error(_)
+            ));
+            assert_eq!(engine.snapshot().config, before);
+            assert_eq!(std::fs::read(&path).unwrap(), disk);
+        }
+    }
+}
+
+#[tokio::test]
+async fn new_proxy_runtime_flags_are_derived_not_client_supplied() {
+    let dir = tempfile::tempdir().unwrap();
+    let engine = test_engine(dir.path().join("config.toml")).unwrap();
+    let mut proxy = engine.snapshot().config.proxies[0].clone();
+    proxy.id = "new-proxy".into();
+    proxy.has_password = true;
+    proxy.password_unreadable = true;
+    assert_eq!(
+        engine.handle(Request::UpsertProxy(proxy)).await,
+        Response::Ok
+    );
+    let snapshot = engine.snapshot();
+    let proxy = snapshot
+        .config
+        .proxies
+        .iter()
+        .find(|p| p.id == "new-proxy")
+        .unwrap();
+    assert!(!proxy.has_password);
+    assert!(!proxy.password_unreadable);
+}
+
+#[test]
+fn startup_discards_invalid_legacy_backup_and_keeps_primary() {
+    for malformed in [true, false] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let backup = dir.path().join("config.toml.bak");
+        let mut cfg = Config::seed();
+        cfg.save_with(&path, &FakeCodec).unwrap();
+        cfg.proxies[0].password = Some("legacy-backup-plaintext".into());
+        let mut text = cfg.to_string().unwrap();
+        if malformed {
+            text.push_str("\ninvalid = [\n");
+        } else {
+            cfg.proxies.push(cfg.proxies[0].clone());
+            text = cfg.to_string().unwrap();
+        }
+        std::fs::write(&backup, text).unwrap();
+        let primary = std::fs::read(&path).unwrap();
+        let engine = test_engine(path.clone()).expect("invalid backup must not block startup");
+        assert!(!engine.snapshot().config.proxies[0].has_password);
+        assert_eq!(std::fs::read(&path).unwrap(), primary);
+        assert!(!backup.exists(), "invalid backup must not retain plaintext");
+    }
+}
+
+#[test]
+fn startup_surfaces_backup_removal_failure() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    Config::seed().save_with(&path, &FakeCodec).unwrap();
+    let backup = dir.path().join("config.toml.bak");
+    std::fs::write(&backup, "password = \"legacy-plaintext\"\ninvalid = [").unwrap();
+    // Deny delete sharing while allowing the service to read the malformed
+    // backup, so the error is specifically removal failure, not read failure.
+    use std::os::windows::fs::OpenOptionsExt;
+    let _locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1) // FILE_SHARE_READ, deliberately no FILE_SHARE_DELETE.
+        .open(&backup)
+        .unwrap();
+    let error = test_engine(path)
+        .err()
+        .expect("removal failure must surface");
+    assert!(error.downcast_ref::<std::io::Error>().is_some());
+    assert!(backup.exists());
+}
+
+#[tokio::test]
+async fn invalid_encrypted_import_is_not_persisted() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let engine = test_engine(path.clone()).unwrap();
+    let before = engine.snapshot().config;
+    let disk = std::fs::read(&path).unwrap();
+    for invalid in [
+        "arbitrary plaintext",
+        "dpapi:unreadable-fake",
+        "dpapi:Zg==",
+        "",
+    ] {
+        let mut imported = before.clone();
+        imported.proxies[0].password_enc = Some(invalid.into());
+        assert!(matches!(
+            engine.handle(Request::ImportConfig(imported)).await,
+            Response::Error(_)
+        ));
+        assert_eq!(engine.snapshot().config, before);
+        assert_eq!(std::fs::read(&path).unwrap(), disk);
+        assert!(!dir.path().join("config.toml.bak").exists());
+    }
+}
+
 #[test]
 fn startup_migrates_plaintext_and_existing_backup() {
     let dir = tempfile::tempdir().unwrap();
@@ -135,7 +261,7 @@ async fn imported_unreadable_blob_is_not_replaced_by_old_password() {
         Response::Ok
     );
     cfg.proxies[0].password = None;
-    cfg.proxies[0].password_enc = Some("dpapi:unreadable-fake".into());
+    cfg.proxies[0].password_enc = Some("fake:unreadable".into());
     assert_eq!(
         engine.handle(Request::ImportConfig(cfg)).await,
         Response::Ok
@@ -145,7 +271,7 @@ async fn imported_unreadable_blob_is_not_replaced_by_old_password() {
     assert!(loaded.proxies[0].password_unreadable);
     assert_eq!(
         loaded.proxies[0].password_enc.as_deref(),
-        Some("dpapi:unreadable-fake")
+        Some("fake:unreadable")
     );
     let mut edit = engine.snapshot().config.proxies[0].clone();
     edit.name = "Unreadable fake proxy".into();
@@ -155,7 +281,7 @@ async fn imported_unreadable_blob_is_not_replaced_by_old_password() {
     );
     assert_eq!(
         stored(&path).proxies[0].password_enc.as_deref(),
-        Some("dpapi:unreadable-fake")
+        Some("fake:unreadable")
     );
     let backup = dir.path().join("config.toml.bak");
     let backup_text = std::fs::read_to_string(&backup).unwrap();
