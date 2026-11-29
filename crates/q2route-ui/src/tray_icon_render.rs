@@ -9,14 +9,14 @@ const SAMPLES: usize = 8;
 const MIN_SCALE: u64 = 10_000;
 
 // Keep the icon legible on either taskbar: a fixed dark tile uses the same
-// semantic upload/proxy and download/direct colors as the dark native theme.
+// route-independent traffic colors as the dark native theme.
 const fn rgb(c: eframe::egui::Color32) -> [u8; 3] {
     [c.r(), c.g(), c.b()]
 }
 const BG: [u8; 3] = rgb(crate::theme::Palette::DARK.background);
-const UP: [u8; 3] = rgb(crate::theme::Palette::DARK.proxy);
-const DOWN: [u8; 3] = rgb(crate::theme::Palette::DARK.direct);
-const GREY: [u8; 3] = rgb(crate::theme::Palette::DARK.muted);
+const UP: [u8; 3] = rgb(crate::theme::Palette::DARK.upload);
+const DOWN: [u8; 3] = rgb(crate::theme::Palette::DARK.download);
+const GREY: [u8; 3] = rgb(crate::theme::Palette::DARK.stopped);
 const PAUSE: [u8; 3] = rgb(crate::theme::Palette::DARK.text);
 const RADIUS: usize = 6;
 /// Bars sit on y = BASE and grow up to BAR_MAX pixels.

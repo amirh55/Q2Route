@@ -46,6 +46,16 @@ fn traffic_chart(ui: &mut egui::Ui, up: u64, down: u64) {
             .data_mut(|data| data.insert_temp(id, (last, samples.clone())));
     }
     let p = theme::palette(ui);
+    ui.horizontal(|ui| {
+        for (label, color) in [("Up", p.upload), ("Down", p.download)] {
+            let (key, _) = ui.allocate_exact_size(egui::vec2(14.0, 12.0), egui::Sense::hover());
+            ui.painter().line_segment(
+                [key.left_center(), key.right_center()],
+                egui::Stroke::new(2.0, color),
+            );
+            ui.label(RichText::new(label).small().color(color));
+        }
+    });
     let (rect, _) =
         ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::hover());
     ui.painter().line_segment(
@@ -59,7 +69,7 @@ fn traffic_chart(ui: &mut egui::Ui, up: u64, down: u64) {
         .max()
         .unwrap_or(0)
         .max(10_000);
-    for (upload, color) in [(true, p.proxy), (false, p.direct)] {
+    for (upload, color) in [(true, p.upload), (false, p.download)] {
         let values: Vec<u64> = samples
             .iter()
             .map(|&(u, d)| if upload { u } else { d })
@@ -293,47 +303,47 @@ fn card(
     client: &Client,
     req: &mut Requests,
 ) {
-    egui::Frame::new()
+    let frame = egui::Frame::new()
         .fill(theme::palette(ui).surface)
         .stroke(egui::Stroke::new(1.0, theme::palette(ui).border))
         .corner_radius(10)
-        .inner_margin(12)
-        .show(ui, |ui| {
-            ui.set_width((width - 24.0).max(0.0));
-            ui.vertical(|ui| {
-                ui.horizontal(|ui| {
-                    let mut enabled = g.enabled;
-                    if has_enabled_toggle(g)
-                        && ui
-                            .checkbox(&mut enabled, "")
-                            .on_hover_text("Enabled")
-                            .changed()
-                    {
-                        req.send(
-                            client,
-                            Request::SetGroupEnabled {
-                                group_id: g.id.clone(),
-                                enabled,
-                            },
-                        );
-                    }
-                    ui.add(egui::Label::new(RichText::new(&g.name).strong().size(15.0)).truncate());
-                });
-                // One line, ellipsised; the full text is in the tooltip.
-                let sum = summary(g);
-                ui.add(egui::Label::new(RichText::new(&sum).weak()).truncate())
-                    .on_hover_text(sum);
-                let stats = s.groups.get(&g.id);
-                let (up, down) = stats.map_or((0, 0), |st| (st.up_bps, st.down_bps));
-                ui.weak(format!(
-                    "Up {}  Down {}",
-                    format_speed(up),
-                    format_speed(down)
-                ));
-                ui.add_space(4.0);
-                action_switch(ui, s, g, client, req);
+        .inner_margin(12);
+    frame.show(ui, |ui| {
+        ui.set_width((width - frame.total_margin().sum().x).max(0.0));
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                let mut enabled = g.enabled;
+                if has_enabled_toggle(g)
+                    && ui
+                        .checkbox(&mut enabled, "")
+                        .on_hover_text("Enabled")
+                        .changed()
+                {
+                    req.send(
+                        client,
+                        Request::SetGroupEnabled {
+                            group_id: g.id.clone(),
+                            enabled,
+                        },
+                    );
+                }
+                ui.add(egui::Label::new(RichText::new(&g.name).strong().size(15.0)).truncate());
             });
+            // One line, ellipsised; the full text is in the tooltip.
+            let sum = summary(g);
+            ui.add(egui::Label::new(RichText::new(&sum).weak()).truncate())
+                .on_hover_text(sum);
+            let stats = s.groups.get(&g.id);
+            let (up, down) = stats.map_or((0, 0), |st| (st.up_bps, st.down_bps));
+            ui.weak(format!(
+                "Up {}  Down {}",
+                format_speed(up),
+                format_speed(down)
+            ));
+            ui.add_space(4.0);
+            action_switch(ui, s, g, client, req);
         });
+    });
 }
 
 pub fn action_switch(
@@ -362,6 +372,8 @@ pub fn action_switch(
     let seg_w = ((avail - 2.0 * ui.spacing().item_spacing.x) / 3.0).clamp(48.0, 70.0);
     let palette = theme::palette(ui);
     ui.horizontal(|ui| {
+        // Keep label padding inside the computed segment width, even at 220 px.
+        ui.spacing_mut().button_padding.x = 6.0;
         let seg = |ui: &mut egui::Ui, on: bool, text: &str, color: Color32| {
             let b = egui::Button::new(RichText::new(text).color(if on {
                 color
@@ -419,6 +431,55 @@ mod tests {
         assert_eq!(points, vec![[0.0, 30.0], [100.0, 0.0]]);
         for p in sparkline_points(&[1, 2, 3], -1.0, -2.0) {
             assert_eq!(p, [0.0, 0.0]);
+        }
+    }
+
+    #[test]
+    fn group_card_rows_stay_inside_available_width() {
+        let ctx = egui::Context::default();
+        theme::apply(&ctx, true);
+        let s = StateSnapshot {
+            running: true,
+            kill_switch_active: false,
+            kill_switch_skipped_apps: vec![],
+            config: Config::seed(),
+            groups: Default::default(),
+            proxy_up: Default::default(),
+            total_up_bps: 0,
+            total_down_bps: 0,
+            proxy_servers: vec![],
+        };
+        let (client, _) = Client::preview(s.clone(), |_| q2route_core::ipc::Response::Ok);
+        for width in [300.0, 520.0, 1000.0, 1200.0] {
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| {
+                    egui::CentralPanel::default().show(ui, |ui| {
+                        ui.spacing_mut().item_spacing.x = CARD_SPACING;
+                        let edge = ui.max_rect().right();
+                        let (cols, width) =
+                            card_columns(ui.available_width(), MIN_CARD_WIDTH, CARD_SPACING);
+                        let row = ui.horizontal_top(|ui| {
+                            for g in s.config.groups.iter().take(cols) {
+                                card(ui, &s, g, width, &client, &mut Requests::default());
+                            }
+                        });
+                        assert!(
+                            row.response.rect.right() <= edge + 0.1,
+                            "row right {} exceeds {}",
+                            row.response.rect.right(),
+                            edge
+                        );
+                    });
+                },
+            );
+            output.textures_delta.clear();
         }
     }
 

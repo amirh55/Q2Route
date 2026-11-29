@@ -258,6 +258,123 @@ pub struct App {
     hidden: bool,
 }
 
+/// Shared offline-safe navigation. Creates only egui widgets; no App or client required.
+pub fn navigation(ui: &mut egui::Ui, current: &mut Page) {
+    let narrow = theme::compact_navigation(ui.available_width());
+    egui::Panel::left("nav")
+        .resizable(false)
+        .frame(
+            egui::Frame::new()
+                .fill(theme::palette(ui).surface)
+                .inner_margin(12),
+        )
+        .exact_size(if narrow { 164.0 } else { 184.0 })
+        .show(ui, |ui| {
+            egui::ScrollArea::vertical().show(ui, |ui| navigation_contents(ui, current));
+        });
+}
+
+pub fn navigation_contents(ui: &mut egui::Ui, current: &mut Page) {
+    let palette = theme::palette(ui);
+    ui.add_space(theme::MD);
+    ui.add(
+        egui::Label::new(
+            egui::RichText::new("Q2Route")
+                .size(22.0)
+                .strong()
+                .color(palette.text),
+        )
+        .wrap_mode(egui::TextWrapMode::Extend),
+    );
+    ui.add_space(theme::XL);
+    for page in Page::ALL {
+        if matches!(page, Page::Proxies | Page::Log) {
+            ui.add_space(theme::MD);
+        }
+        let selected = *current == page;
+        let label = egui::RichText::new(page.label())
+            .size(14.0)
+            .color(if selected {
+                palette.accent
+            } else {
+                palette.secondary
+            });
+        let r = ui.add_sized(
+            [ui.available_width(), 36.0],
+            egui::Button::new(label)
+                .wrap_mode(egui::TextWrapMode::Extend)
+                .fill(if selected {
+                    palette.raised
+                } else {
+                    palette.surface
+                })
+                .stroke(egui::Stroke::new(
+                    1.0,
+                    if selected {
+                        palette.border
+                    } else {
+                        palette.surface
+                    },
+                )),
+        );
+        if selected {
+            ui.painter().rect_filled(
+                egui::Rect::from_min_size(
+                    r.rect.left_top() + egui::vec2(0.0, 8.0),
+                    egui::vec2(3.0, 20.0),
+                ),
+                1,
+                palette.accent,
+            );
+        }
+        if r.clicked() {
+            *current = page;
+        }
+    }
+}
+
+/// Shared banner using an injected client (the preview can supply Client::preview).
+pub fn kill_switch_banner(
+    ui: &mut egui::Ui,
+    active: bool,
+    connected: bool,
+    client: &Client,
+    requests: &mut Requests,
+) {
+    if !active {
+        return;
+    }
+    egui::Frame::new()
+        .fill(theme::palette(ui).raised)
+        .stroke(egui::Stroke::new(1.0, theme::palette(ui).error))
+        .corner_radius(10)
+        .inner_margin(12.0)
+        .show(ui, |ui| {
+            ui.visuals_mut().override_text_color = Some(theme::palette(ui).text);
+            ui.label("Kill switch is blocking the internet because routing is stopped.");
+            ui.horizontal(|ui| {
+                if ui
+                    .add_enabled(connected, egui::Button::new("Start routing"))
+                    .clicked()
+                {
+                    requests.send(client, Request::Start);
+                }
+                if ui
+                    .add_enabled(
+                        connected && requests.kill_switch_ready(),
+                        egui::Button::new("Turn off kill switch"),
+                    )
+                    .clicked()
+                {
+                    if let Some(draft) = requests.kill_switch().cloned() {
+                        requests.write_kill_switch(draft.disabled(), |r| client.send(r));
+                    }
+                }
+            });
+        });
+    ui.add_space(8.0);
+}
+
 impl App {
     /// `hidden` (`--minimized`): start in the tray. eframe always shows the
     /// window after its first frame, so it is hidden again from the first
@@ -308,61 +425,6 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
         ctx.send_viewport_cmd(egui::ViewportCommand::Minimized(false));
         ctx.send_viewport_cmd(egui::ViewportCommand::Focus);
-    }
-
-    fn nav(&mut self, ui: &mut egui::Ui) {
-        let palette = theme::palette(ui);
-        ui.add_space(theme::MD);
-        ui.label(
-            egui::RichText::new("Q2Route")
-                .size(22.0)
-                .strong()
-                .color(palette.text),
-        );
-        ui.add_space(theme::XL);
-        for page in Page::ALL {
-            if matches!(page, Page::Proxies | Page::Log) {
-                ui.add_space(theme::MD);
-            }
-            let selected = self.page == page;
-            let label = egui::RichText::new(page.label())
-                .size(14.0)
-                .color(if selected {
-                    palette.accent
-                } else {
-                    palette.secondary
-                });
-            let r = ui.add_sized(
-                [ui.available_width(), 36.0],
-                egui::Button::new(label)
-                    .fill(if selected {
-                        palette.raised
-                    } else {
-                        palette.surface
-                    })
-                    .stroke(egui::Stroke::new(
-                        1.0,
-                        if selected {
-                            palette.border
-                        } else {
-                            palette.surface
-                        },
-                    )),
-            );
-            if selected {
-                ui.painter().rect_filled(
-                    egui::Rect::from_min_size(
-                        r.rect.left_top() + egui::vec2(0.0, 8.0),
-                        egui::vec2(3.0, 20.0),
-                    ),
-                    1,
-                    palette.accent,
-                );
-            }
-            if r.clicked() {
-                self.page = page;
-            }
-        }
     }
 }
 
@@ -436,19 +498,7 @@ impl eframe::App for App {
             self.requests.kill_switch = None;
             self.requests.observed_kill_switch = None;
         }
-        // Slimmer nav on narrow windows to leave room for the page.
-        let narrow = theme::compact_navigation(ui.available_width());
-        egui::Panel::left("nav")
-            .resizable(false)
-            .frame(
-                egui::Frame::new()
-                    .fill(theme::palette(ui).surface)
-                    .inner_margin(12),
-            )
-            .exact_size(if narrow { 120.0 } else { 184.0 })
-            .show(ui, |ui| {
-                egui::ScrollArea::vertical().show(ui, |ui| self.nav(ui));
-            });
+        navigation(ui, &mut self.page);
         if let Some(err) = self.requests.last_error.clone() {
             egui::Panel::bottom("status").show(ui, |ui| {
                 ui.horizontal(|ui| {
@@ -461,41 +511,13 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default_margins().show(ui, |ui| {
             self.updater.banner(ui);
-            if snap.as_ref().is_some_and(|s| s.kill_switch_active) {
-                egui::Frame::new()
-                    .fill(theme::palette(ui).raised)
-                    .stroke(egui::Stroke::new(1.0, theme::palette(ui).error))
-                    .corner_radius(10)
-                    .inner_margin(12.0)
-                    .show(ui, |ui| {
-                        ui.visuals_mut().override_text_color = Some(theme::palette(ui).text);
-                        ui.label(
-                            "Kill switch is blocking the internet because routing is stopped.",
-                        );
-                        ui.horizontal(|ui| {
-                            if ui
-                                .add_enabled(connected, egui::Button::new("Start routing"))
-                                .clicked()
-                            {
-                                self.requests.send(&self.client, Request::Start);
-                            }
-                            if ui
-                                .add_enabled(
-                                    connected && self.requests.kill_switch_ready(),
-                                    egui::Button::new("Turn off kill switch"),
-                                )
-                                .clicked()
-                            {
-                                if let Some(draft) = self.requests.kill_switch().cloned() {
-                                    self.requests.write_kill_switch(draft.disabled(), |r| {
-                                        self.client.send(r)
-                                    });
-                                }
-                            }
-                        });
-                    });
-                ui.add_space(8.0);
-            }
+            kill_switch_banner(
+                ui,
+                snap.as_ref().is_some_and(|s| s.kill_switch_active),
+                connected,
+                &self.client,
+                &mut self.requests,
+            );
             if !connected {
                 dashboard::service_banner(ui);
             }
@@ -770,5 +792,61 @@ mod app_rule_write_tests {
             rx
         });
         assert!(!req.app_rules_ready());
+    }
+}
+
+#[cfg(test)]
+mod navigation_tests {
+    use super::*;
+
+    #[test]
+    fn shared_navigation_keeps_every_label_on_one_line() {
+        for width in [520.0, 1200.0] {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx, true);
+            let mut page = Page::Dashboard;
+            let mut output = ctx.run_ui(
+                egui::RawInput {
+                    screen_rect: Some(egui::Rect::from_min_size(
+                        egui::Pos2::ZERO,
+                        egui::vec2(width, 700.0),
+                    )),
+                    ..Default::default()
+                },
+                |ui| navigation(ui, &mut page),
+            );
+            let mut labels = Vec::new();
+            fn collect(shape: &egui::Shape, labels: &mut Vec<(String, usize, f32)>) {
+                match shape {
+                    egui::Shape::Vec(shapes) => {
+                        for shape in shapes {
+                            collect(shape, labels);
+                        }
+                    }
+                    egui::Shape::Text(text) => labels.push((
+                        text.galley.job.text.clone(),
+                        text.galley.rows.len(),
+                        text.pos.x + text.galley.size().x,
+                    )),
+                    _ => {}
+                }
+            }
+            for shape in &output.shapes {
+                collect(&shape.shape, &mut labels);
+            }
+            for label in std::iter::once("Q2Route").chain(Page::ALL.map(Page::label)) {
+                let (_, rows, right) = labels
+                    .iter()
+                    .find(|(text, _, _)| text == label)
+                    .unwrap_or_else(|| panic!("missing {label}"));
+                assert_eq!(*rows, 1, "{label} wraps at {width}");
+                assert!(
+                    *right < if width < 640.0 { 164.0 } else { 184.0 },
+                    "{label} escapes sidebar"
+                );
+            }
+            assert_eq!(page, Page::Dashboard);
+            output.textures_delta.clear();
+        }
     }
 }
