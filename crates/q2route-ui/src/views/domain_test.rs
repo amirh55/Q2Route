@@ -1,0 +1,468 @@
+//! "Test a domain" + "Add to group…" panel.
+
+use std::net::IpAddr;
+
+use eframe::egui::{self, Color32, RichText};
+use q2route_core::config::{Group, GroupId, Rule};
+use q2route_core::decide::Route;
+use q2route_core::ipc::{DomainTestResult, Request, Response, StateSnapshot};
+use q2route_core::matchers::DomainPattern;
+use q2route_core::suggest::domain_patterns;
+use tokio::sync::oneshot;
+
+use crate::client::Client;
+use crate::views::connections::route_label;
+use crate::views::dashboard;
+use crate::views::groups::ProcPicker;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum PatternMode {
+    Exact,
+    #[default]
+    Wildcard,
+}
+
+/// Returns `(rule_pattern, explanation)` for `host` under `mode`.
+pub fn pattern_preview(host: &str, mode: PatternMode) -> (String, String) {
+    let clean = host.trim().trim_end_matches('.').to_lowercase();
+    match mode {
+        PatternMode::Exact => (
+            clean.clone(),
+            format!("Matches only '{clean}' (not subdomains)."),
+        ),
+        PatternMode::Wildcard => {
+            let pats = domain_patterns(&clean);
+            let pat = pats
+                .into_iter()
+                .nth(1)
+                .unwrap_or_else(|| format!("*.{clean}"));
+            let base = pat.strip_prefix("*.").unwrap_or(&pat);
+            (
+                pat.clone(),
+                format!("Matches '{base}' and all subdomains (e.g. sub.{base})."),
+            )
+        }
+    }
+}
+
+/// True if `group` already has a pure-domain rule matching `host`.
+pub fn already_in_group(group: &Group, host: &str) -> bool {
+    let clean = host.trim().trim_end_matches('.').to_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    group.rules.iter().any(|r| {
+        r.apps.is_empty()
+            && r.ips.is_empty()
+            && r.ports.is_empty()
+            && r.protocol.is_none()
+            && r.domains
+                .iter()
+                .any(|d| DomainPattern::parse(d).is_ok_and(|p| p.matches(&clean)))
+    })
+}
+
+enum PendingTest {
+    Idle,
+    Waiting(oneshot::Receiver<Response>),
+}
+
+enum PendingAdd {
+    Idle,
+    Waiting(oneshot::Receiver<Response>),
+}
+
+pub struct DomainTestView {
+    target: String,
+    app: String,
+    picking_app: Option<ProcPicker>,
+    pending_test: PendingTest,
+    result: Option<DomainTestResult>,
+    error: Option<String>,
+    selected_group: Option<GroupId>,
+    pattern_mode: PatternMode,
+    pending_add: PendingAdd,
+    add_status: Option<Result<String, String>>,
+}
+
+impl Default for DomainTestView {
+    fn default() -> Self {
+        Self {
+            target: String::new(),
+            app: String::new(),
+            picking_app: None,
+            pending_test: PendingTest::Idle,
+            result: None,
+            error: None,
+            selected_group: None,
+            pattern_mode: PatternMode::Wildcard,
+            pending_add: PendingAdd::Idle,
+            add_status: None,
+        }
+    }
+}
+
+impl DomainTestView {
+    fn start_test(&mut self, client: &Client) {
+        let target = self.target.trim().to_string();
+        if target.is_empty() {
+            self.error = Some("Enter a domain, URL, or IP address.".into());
+            return;
+        }
+        let app = {
+            let a = self.app.trim();
+            if a.is_empty() {
+                None
+            } else {
+                Some(a.to_string())
+            }
+        };
+        self.error = None;
+        self.add_status = None;
+        self.pending_test = PendingTest::Waiting(client.send(Request::TestDomain { target, app }));
+    }
+
+    fn poll(&mut self, client: &Client) {
+        if let PendingTest::Waiting(rx) = &mut self.pending_test {
+            match rx.try_recv() {
+                Ok(Response::DomainTest(res)) => {
+                    self.result = Some(res);
+                    self.error = None;
+                    self.pending_test = PendingTest::Idle;
+                }
+                Ok(Response::Error(e)) => {
+                    self.error = Some(e);
+                    self.pending_test = PendingTest::Idle;
+                }
+                Ok(_) => {
+                    self.error = Some("unexpected response from service".into());
+                    self.pending_test = PendingTest::Idle;
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.error = Some("disconnected".into());
+                    self.pending_test = PendingTest::Idle;
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let PendingAdd::Waiting(rx) = &mut self.pending_add {
+            match rx.try_recv() {
+                Ok(Response::Ok) => {
+                    self.pending_add = PendingAdd::Idle;
+                    self.add_status = Some(Ok("Rule added.".into()));
+                    self.start_test(client);
+                }
+                Ok(Response::Error(e)) => {
+                    self.pending_add = PendingAdd::Idle;
+                    self.add_status = Some(Err(e));
+                }
+                Ok(_) => {
+                    self.pending_add = PendingAdd::Idle;
+                    self.add_status = Some(Err("unexpected response from service".into()));
+                }
+                Err(oneshot::error::TryRecvError::Closed) => {
+                    self.pending_add = PendingAdd::Idle;
+                    self.add_status = Some(Err("disconnected".into()));
+                }
+                Err(oneshot::error::TryRecvError::Empty) => {}
+            }
+        }
+    }
+
+    pub fn show(&mut self, ui: &mut egui::Ui, snap: &StateSnapshot, client: &Client) {
+        self.poll(client);
+
+        ui.heading("Test a domain");
+        ui.add_space(4.0);
+
+        let testing = matches!(self.pending_test, PendingTest::Waiting(_));
+        let adding = matches!(self.pending_add, PendingAdd::Waiting(_));
+        let busy = testing || adding;
+
+        let mut trigger_test = false;
+        ui.horizontal(|ui| {
+            let target_resp = ui.add_enabled(
+                !busy,
+                egui::TextEdit::singleline(&mut self.target)
+                    .desired_width(240.0)
+                    .hint_text("domain or URL"),
+            );
+            if target_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                trigger_test = true;
+            }
+
+            let app_resp = ui.add_enabled(
+                !busy,
+                egui::TextEdit::singleline(&mut self.app)
+                    .desired_width(170.0)
+                    .hint_text("optional app (e.g. chrome.exe)"),
+            );
+            if app_resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                trigger_test = true;
+            }
+
+            if ui
+                .add_enabled(!busy, egui::Button::new("Pick app…"))
+                .clicked()
+            {
+                self.picking_app = Some(ProcPicker::new(client));
+            }
+            if !self.app.is_empty() && ui.add_enabled(!busy, egui::Button::new("Clear")).clicked() {
+                self.app.clear();
+            }
+
+            if ui
+                .add_enabled(!busy && client.connected(), egui::Button::new("Test"))
+                .clicked()
+            {
+                trigger_test = true;
+            }
+
+            if testing {
+                ui.spinner();
+            }
+        });
+
+        if let Some(picker) = self.picking_app.as_mut() {
+            let (close, picked) = picker.show(ui, true);
+            if let Some(exe) = picked {
+                self.app = exe;
+                self.picking_app = None;
+            } else if close {
+                self.picking_app = None;
+            }
+        }
+
+        if trigger_test && !busy && client.connected() {
+            self.start_test(client);
+        }
+
+        if let Some(err) = &self.error {
+            ui.add_space(4.0);
+            ui.colored_label(ui.visuals().error_fg_color, err);
+        }
+
+        if let Some(res) = self.result.clone() {
+            ui.add_space(6.0);
+            self.show_result(ui, snap, client, &res, busy);
+        }
+    }
+
+    fn show_result(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &StateSnapshot,
+        client: &Client,
+        res: &DomainTestResult,
+        busy: bool,
+    ) {
+        let (badge_text, badge_color) = match &res.route {
+            Route::Direct => ("Direct".to_string(), dashboard::DIRECT),
+            Route::Block => ("Block".to_string(), dashboard::BLOCK),
+            Route::Proxy(id) => {
+                let label = dashboard::profile(&snap.config, id).map_or_else(
+                    || route_label(&res.route),
+                    |p| format!("Proxy ({})", p.name),
+                );
+                (label, dashboard::PROXY)
+            }
+        };
+
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(format!("{}:{}", res.host, res.port)).strong());
+            egui::Frame::NONE
+                .fill(badge_color)
+                .corner_radius(3.0)
+                .inner_margin(egui::Margin::symmetric(6, 2))
+                .show(ui, |ui| {
+                    ui.label(RichText::new(badge_text).color(Color32::WHITE).strong());
+                });
+        });
+
+        egui::Grid::new("domain_test_result_grid")
+            .num_columns(2)
+            .spacing([12.0, 4.0])
+            .show(ui, |ui| {
+                if let Some(app_rule) = &res.app_rule {
+                    ui.weak("App rule");
+                    ui.label(app_rule);
+                    ui.end_row();
+                } else {
+                    ui.weak("Group");
+                    ui.label(
+                        res.group_name
+                            .as_deref()
+                            .or(res.group_id.as_deref())
+                            .unwrap_or("—"),
+                    );
+                    ui.end_row();
+                }
+
+                ui.weak("Why");
+                ui.label(&res.reason);
+                ui.end_row();
+
+                ui.weak("Resolved IPs");
+                if res.resolved.is_empty() {
+                    ui.label("—");
+                } else {
+                    let ips: Vec<String> = res.resolved.iter().map(|ip| ip.to_string()).collect();
+                    ui.label(ips.join(", "));
+                }
+                ui.end_row();
+
+                ui.weak("Connect");
+                match (&res.route, res.connect_ms, &res.error) {
+                    (Route::Block, _, _) => {
+                        ui.label("Blocked");
+                    }
+                    (_, Some(ms), None) => {
+                        ui.label(format!("{ms} ms"));
+                    }
+                    (_, _, Some(err)) => {
+                        ui.colored_label(ui.visuals().error_fg_color, err);
+                    }
+                    _ => {
+                        ui.label("—");
+                    }
+                }
+                ui.end_row();
+            });
+
+        if res.reason.contains("matched resolved IP") {
+            ui.weak("Hint: this route depended on the resolved IP (e.g. GeoIP or IP rule).");
+        }
+
+        ui.add_space(6.0);
+        self.show_add_to_group(ui, snap, client, res, busy);
+    }
+
+    fn show_add_to_group(
+        &mut self,
+        ui: &mut egui::Ui,
+        snap: &StateSnapshot,
+        client: &Client,
+        res: &DomainTestResult,
+        busy: bool,
+    ) {
+        let groups: Vec<&Group> = snap.config.groups.iter().filter(|g| !g.catch_all).collect();
+        if groups.is_empty() {
+            return;
+        }
+        let selected_valid = self
+            .selected_group
+            .as_ref()
+            .is_some_and(|id| groups.iter().any(|g| &g.id == id));
+        if !selected_valid {
+            self.selected_group = Some(groups[0].id.clone());
+        }
+        let current_group = self
+            .selected_group
+            .as_ref()
+            .and_then(|id| groups.iter().find(|g| &g.id == id).copied())
+            .unwrap_or(groups[0]);
+
+        let is_ip = res.host.parse::<IpAddr>().is_ok();
+        let (pattern, preview) = pattern_preview(&res.host, self.pattern_mode);
+        let duplicate = !is_ip && already_in_group(current_group, &res.host);
+
+        ui.horizontal(|ui| {
+            ui.label("Add to group:");
+            egui::ComboBox::from_id_salt("domain_test_group_combo")
+                .selected_text(&current_group.name)
+                .show_ui(ui, |ui| {
+                    for g in &groups {
+                        ui.selectable_value(&mut self.selected_group, Some(g.id.clone()), &g.name);
+                    }
+                });
+
+            ui.radio_value(&mut self.pattern_mode, PatternMode::Exact, "exact");
+            ui.radio_value(&mut self.pattern_mode, PatternMode::Wildcard, "*.domain");
+
+            let add_enabled = !busy && !is_ip && client.connected();
+            if ui
+                .add_enabled(add_enabled, egui::Button::new("Add"))
+                .clicked()
+            {
+                self.add_status = None;
+                self.pending_add = PendingAdd::Waiting(client.send(Request::AddRule {
+                    group_id: current_group.id.clone(),
+                    rule: Rule {
+                        domains: vec![pattern.clone()],
+                        ..Rule::default()
+                    },
+                }));
+            }
+        });
+
+        if is_ip {
+            ui.weak("Add to group is disabled for IP literals.");
+        } else {
+            ui.weak(format!("Pattern '{pattern}': {preview}"));
+            if duplicate {
+                ui.colored_label(
+                    Color32::from_rgb(0xee, 0xb0, 0x33),
+                    format!(
+                        "'{}' is already matched by a rule in '{}'.",
+                        res.host, current_group.name
+                    ),
+                );
+            }
+        }
+
+        if let Some(status) = &self.add_status {
+            match status {
+                Ok(msg) => {
+                    ui.colored_label(Color32::from_rgb(0x66, 0xbb, 0x6a), msg);
+                }
+                Err(err) => {
+                    ui.colored_label(ui.visuals().error_fg_color, err);
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use q2route_core::config::Action;
+
+    #[test]
+    fn pattern_preview_exact_and_wildcard() {
+        let (pat, desc) = pattern_preview("Example.COM.", PatternMode::Exact);
+        assert_eq!(pat, "example.com");
+        assert!(desc.contains("only 'example.com'"));
+
+        let (pat, desc) = pattern_preview("Example.COM.", PatternMode::Wildcard);
+        assert_eq!(pat, "*.example.com");
+        assert!(desc.contains("example.com"));
+        assert!(desc.contains("subdomains"));
+
+        let (pat, desc) = pattern_preview("www.example.com", PatternMode::Wildcard);
+        assert_eq!(pat, "*.example.com");
+        assert!(desc.contains("example.com"));
+    }
+
+    #[test]
+    fn already_in_group_checks_exact_and_suffix_rules() {
+        let g = Group {
+            id: "direct".into(),
+            name: "Direct".into(),
+            action: Action::Direct,
+            enabled: true,
+            catch_all: false,
+            rules: vec![Rule {
+                domains: vec!["*.ir".into(), "exact.example".into()],
+                ..Rule::default()
+            }],
+        };
+
+        assert!(already_in_group(&g, "shop.ir"));
+        assert!(already_in_group(&g, "ir"));
+        assert!(already_in_group(&g, "Exact.Example."));
+        assert!(!already_in_group(&g, "sub.exact.example"));
+        assert!(!already_in_group(&g, "other.com"));
+    }
+}

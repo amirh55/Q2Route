@@ -349,3 +349,16 @@ sc qc Q2Route
 | U7 | With release v0.2.1 published (the next one), start a 0.2.0 install. | The banner "Q2Route 0.2.1 is available." with Install update, Release notes and Later shows within about 10 s of start. Later hides it until the next start. | |
 | U8 | Click Install update. | Progress text "Downloading… x / y MB", then the UAC prompt; the setup runs silently, Q2Route reopens, and Settings shows `Version 0.2.1`. | |
 | U9 | Disconnect the network. Click "Check now" in Settings > Updates; restart with automatic checks on. | "Check now" shows `Could not check for updates: <reason>`; the automatic check shows nothing. | |
+
+## M18: test a domain + add to group
+
+Manual checks below are pending; they were not run against the live installation during development.
+
+| # | Step | Expected | Result |
+|---|---|---|---|
+| D1 | Test an Iranian domain (e.g. `digikala.ir`). | Route badge shows Direct, matching group/reason, resolved IP(s), and TCP connect time in ms. | not run |
+| D2 | Test a foreign domain (e.g. `example.com`). | Route badge shows the proxy profile, resolved IP(s) via proxied DNS, and SOCKS5 connect time in ms. | not run |
+| D3 | Pick or type an app with an app rule and test a domain. | Route reflects the app rule override and displays the matching app rule. | not run |
+| D4 | Test a domain matching a Block group. | Route badge shows Block and Connect shows `Blocked`, with no network traffic sent. | not run |
+| D5 | Use "Add to group…" to add a tested domain to a Direct or Proxy group, then click Add. | Rule is added and the test automatically re-runs, showing the updated route. | not run |
+| D6 | Test a nonexistent/typo domain (e.g. `nonexistent.invalid`). | Clear error message is displayed without crashing or hanging. | not run |

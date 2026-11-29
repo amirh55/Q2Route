@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 
 use crate::client::Client;
 use crate::theme::{self, widgets, ButtonKind};
+use crate::views::domain_test::DomainTestView;
 use crate::views::groups::{join_entries, split_entries};
 
 /// True when `s` is a usable `ip:port` resolver address.
@@ -72,6 +73,7 @@ pub struct DnsView {
     /// `None` until the first snapshot arrives.
     form: Option<Form>,
     pending: Pending,
+    domain_test: DomainTestView,
 }
 
 impl Default for DnsView {
@@ -79,6 +81,7 @@ impl Default for DnsView {
         DnsView {
             form: None,
             pending: Pending::Idle,
+            domain_test: DomainTestView::default(),
         }
     }
 }
@@ -105,6 +108,10 @@ impl DnsView {
     pub fn show(&mut self, ui: &mut egui::Ui, snap: Option<&StateSnapshot>, client: &Client) {
         let Some(s) = snap else { return };
         self.poll();
+        self.domain_test.show(ui, s, client);
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(8.0);
         let current = &s.config.settings.dns;
         let form = self
             .form
