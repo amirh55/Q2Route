@@ -260,6 +260,23 @@ taskkill /F /IM q2route-service.exe
 Get-NetFirewallRule -DisplayName "Q2Route relay"
 ```
 
+## M16: kill switch
+
+Manual administrator checks only on an explicitly approved disposable Windows test system. Never run these on a live user machine as automated verification. All results below are pending. Keep an elevated recovery prompt available before enabling.
+
+| # | Step | Expected | Result |
+|---|---|---|---|
+| K1 | While routing, enable Kill switch in Settings. | Internet still works via configured routes; no blocking banner; setting persists. | |
+| K2 | Stop routing. | Internet blocked except configured loopback/DHCP/LAN/proxy executable exceptions; red global banner appears; allowed v2ray can still connect. | |
+| K3 | Start routing from the banner. | Existing routing works; banner disappears. | |
+| K4 | Kill the service from Task Manager on the disposable test system. | Dynamic permit disappears; persistent blocks prevent ordinary outbound TCP/UDP V4/V6. | |
+| K5 | Set service startup to manual and reboot the disposable test system. | Boot-time policy blocks outbound except loopback/DHCP/allowed LAN before BFE; persistent policy takes over after BFE. No boot-time app exceptions. | |
+| K6 | Turn off using Settings and separately banner Turn off kill switch. | All Q2Route WFP objects removed transactionally; normal internet returns; state/config disabled. | |
+| K7 | With service stopped, run elevated q2route-service.exe killswitch off. | Cleanup does not need IPC or config; only Q2Route-owned WFP objects removed and normal internet restored. Saved enabled config may reinstall on next service startup; disable it through UI before normal restart. | |
+| K8 | Uninstall through service command and installer. Inspect netsh wfp show filters. | Cleanup runs before removal; no Q2Route provider/filter remains. | |
+| K9 | Toggle Allow local network; add a running proxy process, add exe, remove exe. | LAN ranges follow option; only listed proxy paths bypass stopped-state policy; no name-only bypass. | |
+| K10 | Repeat enable and change app list/LAN options; inject native installation failure on test system only. | No duplicate objects; transaction rollback keeps previous complete policy; error is visible. | |
+
 ## M15: connections by app
 
 Manual checks pending; no live application or service was launched during implementation.
