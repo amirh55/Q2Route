@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 
 use crate::client::Client;
 use crate::theme::{self, widgets, ButtonKind};
+use crate::views::domain_test::DomainTestView;
 use crate::views::groups::{join_entries, split_entries};
 
 /// True when `s` is a usable `ip:port` resolver address.
@@ -72,6 +73,7 @@ pub struct DnsView {
     /// `None` until the first snapshot arrives.
     form: Option<Form>,
     pending: Pending,
+    domain_test: DomainTestView,
 }
 
 impl Default for DnsView {
@@ -79,6 +81,7 @@ impl Default for DnsView {
         DnsView {
             form: None,
             pending: Pending::Idle,
+            domain_test: DomainTestView::default(),
         }
     }
 }
@@ -110,6 +113,9 @@ impl DnsView {
             .form
             .get_or_insert_with(|| Form::from_settings(current));
         widgets::header(ui, "DNS", EXPLANATION);
+        ui.add_space(theme::SM);
+        let domain_test = &mut self.domain_test;
+        widgets::card(ui, |ui| domain_test.show(ui, s, client));
         ui.add_space(theme::SM);
         let busy = matches!(self.pending, Pending::Waiting(..));
         widgets::card(ui, |ui| {

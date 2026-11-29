@@ -4,6 +4,7 @@
 pub mod classify;
 pub mod conns;
 pub mod dns_proxy;
+pub mod domain_test;
 pub mod engine;
 pub mod flows;
 pub mod geo;

@@ -9,7 +9,7 @@ use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::io;
-use std::net::SocketAddr;
+use std::net::{IpAddr, SocketAddr};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 
 pub const PIPE_NAME: &str = r"\\.\pipe\q2route";
@@ -87,6 +87,12 @@ pub enum Request {
     UpdateGeo,
     /// Replaces the whole config (all or nothing; backup kept as `.bak`).
     ImportConfig(Config),
+    /// Tests which route a domain, URL, or IP would take and measures connect latency.
+    TestDomain {
+        target: String,
+        #[serde(default)]
+        app: Option<String>,
+    },
 }
 
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
@@ -129,6 +135,25 @@ pub enum Response {
     Usage(UsageReport),
     Log(Vec<LogEntry>),
     Geo(GeoStatus),
+    DomainTest(DomainTestResult),
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
+pub struct DomainTestResult {
+    pub host: String,
+    pub port: u16,
+    pub route: Route,
+    pub group_id: Option<GroupId>,
+    pub group_name: Option<String>,
+    pub reason: String,
+    #[serde(default)]
+    pub app_rule: Option<String>,
+    #[serde(default)]
+    pub resolved: Vec<IpAddr>,
+    #[serde(default)]
+    pub connect_ms: Option<u32>,
+    #[serde(default)]
+    pub error: Option<String>,
 }
 
 /// One geo data file on disk.

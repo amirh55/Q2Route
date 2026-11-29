@@ -298,3 +298,52 @@ fn snapshot_without_proxy_servers_decodes() {
     let old: StateSnapshot = serde_json::from_value(v).unwrap();
     assert!(old.proxy_servers.is_empty());
 }
+
+#[tokio::test]
+async fn domain_test_ipc_roundtrip_and_compat() {
+    let req = Request::TestDomain {
+        target: "https://example.com/foo".into(),
+        app: Some("chrome.exe".into()),
+    };
+    let resp = Response::DomainTest(DomainTestResult {
+        host: "example.com".into(),
+        port: 443,
+        route: q2route_core::decide::Route::Proxy("v2ray".into()),
+        group_id: Some("everything-else".into()),
+        group_name: Some("Everything else".into()),
+        reason: "catch-all".into(),
+        app_rule: None,
+        resolved: vec!["93.184.216.34".parse().unwrap()],
+        connect_ms: Some(42),
+        error: None,
+    });
+    let (mut a, mut b) = duplex(1 << 16);
+    write_msg(&mut a, &req).await.unwrap();
+    write_msg(&mut a, &ServerMsg::Response(resp.clone()))
+        .await
+        .unwrap();
+    let got_req: Request = read_msg(&mut b).await.unwrap();
+    let got_resp: ServerMsg = read_msg(&mut b).await.unwrap();
+    assert_eq!(got_req, req);
+    assert_eq!(got_resp, ServerMsg::Response(resp));
+
+    // Backward-compatible parsing: minimal Request::TestDomain without `app`,
+    // and minimal DomainTestResult without optional fields.
+    let min_req: Request =
+        serde_json::from_str(r#"{"TestDomain":{"target":"example.com"}}"#).unwrap();
+    assert_eq!(
+        min_req,
+        Request::TestDomain {
+            target: "example.com".into(),
+            app: None,
+        }
+    );
+    let min_res: DomainTestResult = serde_json::from_str(
+        r#"{"host":"example.com","port":443,"route":"Direct","group_id":null,"group_name":null,"reason":"own"}"#,
+    )
+    .unwrap();
+    assert!(min_res.app_rule.is_none());
+    assert!(min_res.resolved.is_empty());
+    assert!(min_res.connect_ms.is_none());
+    assert!(min_res.error.is_none());
+}

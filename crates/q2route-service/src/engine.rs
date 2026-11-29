@@ -73,6 +73,7 @@ struct Inner {
     cfg_lock: tokio::sync::Mutex<()>,
     proxy_up: Mutex<HashMap<ProfileId, bool>>,
     background: AtomicBool,
+    domain_test_running: AtomicBool,
 }
 
 struct Running {
@@ -218,6 +219,7 @@ impl Engine {
                 cfg_lock: tokio::sync::Mutex::new(()),
                 proxy_up: Mutex::new(HashMap::new()),
                 background: AtomicBool::new(false),
+                domain_test_running: AtomicBool::new(false),
             }),
         })
     }
@@ -859,6 +861,37 @@ impl Inner {
             }
             // The pipe server answers Subscribe itself (via `subscribe`).
             Request::Subscribe => Response::Ok,
+            Request::TestDomain { target, app } => {
+                if self.domain_test_running.swap(true, Ordering::SeqCst) {
+                    return Response::Error("another domain test is already running".into());
+                }
+                struct Reset<'a>(&'a AtomicBool);
+                impl Drop for Reset<'_> {
+                    fn drop(&mut self) {
+                        self.0.store(false, Ordering::SeqCst);
+                    }
+                }
+                let _guard = Reset(&self.domain_test_running);
+                let cfg = self.relay().cfg.load_full();
+                let rs = self.relay().rules.load_full();
+                let auto = self.relay().proxy_servers.load_full();
+                match crate::domain_test::run_domain_test_with_deadline(
+                    &cfg,
+                    &rs,
+                    &auto,
+                    &target,
+                    app.as_deref(),
+                    &crate::domain_test::RealResolver,
+                    &crate::domain_test::RealConnector,
+                    crate::domain_test::DOMAIN_TEST_TIMEOUT,
+                    crate::domain_test::DOMAIN_TEST_DEADLINE,
+                )
+                .await
+                {
+                    Ok(res) => Response::DomainTest(res),
+                    Err(e) => Response::Error(e),
+                }
+            }
         }
     }
 
