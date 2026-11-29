@@ -14,8 +14,8 @@ use crate::client::Client;
 use crate::file_dialog;
 use crate::leak::LeakCheck;
 use crate::settings::{set_autostart, Theme, UiSettings};
+use crate::theme::{self, widgets, ButtonKind, MessageKind};
 use crate::update::{self, Updater};
-use crate::views::dashboard::{BLOCK, DIRECT};
 use crate::views::log::local_offset_min;
 use crate::views::usage::fmt_bytes;
 
@@ -80,34 +80,38 @@ pub struct KillSwitchView {
 
 impl KillSwitchView {
     pub fn show(&mut self, ui: &mut egui::Ui, client: &Client, req: &mut Requests) {
-        ui.add_space(16.0);
-        ui.heading("Kill switch");
+        widgets::section(ui, "Kill switch");
         ui.label("Blocks the internet whenever Q2Route is not routing (stopped, crashed or starting up), so nothing goes out with your real IP.");
         if let Some(snapshot) = client.latest() {
             for path in &snapshot.kill_switch_skipped_apps {
-                ui.colored_label(ui.visuals().warn_fg_color, allowed_app_warning(path));
+                widgets::message(ui, &allowed_app_warning(path), MessageKind::Warning);
             }
         }
         let ready = client.connected() && req.kill_switch_ready();
-        let Some(mut draft) = req.kill_switch().cloned() else {
+        let preview_draft = if client.is_preview() {
+            client
+                .latest()
+                .map(|s| KillSwitchDraft::from_config(&s.config))
+        } else {
+            None
+        };
+        let Some(mut draft) = preview_draft.or_else(|| req.kill_switch().cloned()) else {
             ui.weak("Waiting for service state…");
             return;
         };
         let mut changed = false;
         ui.add_enabled_ui(ready, |ui| {
-            changed |= ui
-                .checkbox(&mut draft.enabled, "Enable kill switch")
-                .changed();
-            changed |= ui
-                .checkbox(&mut draft.allow_lan, "Allow local network")
-                .changed();
+            changed |=
+                widgets::toggle_row(ui, &mut draft.enabled, "Enable kill switch", "").changed();
+            changed |=
+                widgets::toggle_row(ui, &mut draft.allow_lan, "Allow local network", "").changed();
             ui.label("Allowed apps (can access the internet while blocked):");
             let mut app = None;
             ui.horizontal(|ui| {
-                if ui.button("Add running process…").clicked() {
+                if widgets::button(ui, "Add running process…", ButtonKind::Secondary).clicked() {
                     self.picking = Some(super::groups::ProcPicker::new(client));
                 }
-                if ui.button("Add exe…").clicked() {
+                if widgets::button(ui, "Add exe…", ButtonKind::Secondary).clicked() {
                     app = file_dialog::pick_exe().map(|p| p.to_string_lossy().into_owned());
                 }
             });
@@ -132,7 +136,7 @@ impl KillSwitchView {
                 ui.push_id(("kill_switch_app", i), |ui| {
                     ui.horizontal(|ui| {
                         ui.label(app);
-                        if ui.button("Remove").clicked() {
+                        if widgets::button(ui, "Remove", ButtonKind::Danger).clicked() {
                             remove = Some(i);
                         }
                     });
@@ -150,7 +154,7 @@ impl KillSwitchView {
             ui.weak("Waiting for service state…");
         }
         if let Some(message) = &self.message {
-            ui.colored_label(ui.visuals().error_fg_color, message);
+            widgets::message(ui, message, MessageKind::Error);
         }
     }
 }
@@ -290,11 +294,11 @@ pub fn geo_update_line(updated: &[String]) -> String {
     }
 }
 
-pub fn level_color(level: Level) -> egui::Color32 {
+pub fn level_color(palette: theme::Palette, level: Level) -> egui::Color32 {
     match level {
-        Level::NoLeak => DIRECT,
-        Level::Leak => BLOCK,
-        Level::CantTell => egui::Color32::GRAY,
+        Level::NoLeak => palette.direct,
+        Level::Leak => palette.block,
+        Level::CantTell => palette.muted,
     }
 }
 
@@ -307,42 +311,39 @@ pub fn show(
     backup: &mut SettingsState,
     updater: &mut Updater,
 ) {
-    ui.heading("Settings");
-    ui.add_space(8.0);
-    let mut changed = false;
-    if ui
-        .checkbox(&mut s.start_with_windows, "Start with Windows")
-        .changed()
-    {
-        match set_autostart(s.start_with_windows) {
-            Ok(()) => changed = true,
-            Err(e) => {
-                s.start_with_windows = !s.start_with_windows;
-                req.last_error = Some(format!("Start with Windows: {e}"));
+    widgets::header(ui, "Settings", "");
+    ui.add_space(theme::SM);
+    widgets::card(ui, |ui| {
+        let mut changed = false;
+        if widgets::toggle_row(ui, &mut s.start_with_windows, "Start with Windows", "").changed() {
+            match set_autostart(s.start_with_windows) {
+                Ok(()) => changed = true,
+                Err(e) => {
+                    s.start_with_windows = !s.start_with_windows;
+                    req.last_error = Some(format!("Start with Windows: {e}"));
+                }
             }
         }
-    }
-    changed |= ui.checkbox(&mut s.close_to_tray, "Close to tray").changed();
-    if changed {
-        if let Err(e) = s.save() {
-            req.last_error = Some(format!("Saving settings: {e}"));
+        changed |= widgets::toggle_row(ui, &mut s.close_to_tray, "Close to tray", "").changed();
+        if changed {
+            if let Err(e) = s.save() {
+                req.last_error = Some(format!("Saving settings: {e}"));
+            }
         }
-    }
-    appearance_section(ui, s, req);
-    backup.kill_switch.show(ui, client, req);
-
-    geo_section(ui, client, req, backup);
-    backup_section(ui, client, backup);
-    updates_section(ui, s, req, updater);
-    leak_section(ui, client, leak);
+    });
+    widgets::card(ui, |ui| appearance_section(ui, s, req));
+    widgets::card(ui, |ui| backup.kill_switch.show(ui, client, req));
+    widgets::card(ui, |ui| geo_section(ui, client, req, backup));
+    widgets::card(ui, |ui| backup_section(ui, client, backup));
+    widgets::card(ui, |ui| updates_section(ui, s, req, updater));
+    widgets::card(ui, |ui| leak_section(ui, client, leak));
 }
 
 fn appearance_section(ui: &mut egui::Ui, s: &mut UiSettings, req: &mut Requests) {
-    ui.add_space(16.0);
-    ui.heading("Appearance");
-    ui.add_space(8.0);
+    widgets::section(ui, "Appearance");
+    ui.add_space(theme::SM);
     let mut changed = false;
-    ui.horizontal(|ui| {
+    ui.horizontal_wrapped(|ui| {
         ui.label("Theme:");
         for (t, label) in [
             (Theme::Dark, "Dark"),
@@ -355,9 +356,8 @@ fn appearance_section(ui: &mut egui::Ui, s: &mut UiSettings, req: &mut Requests)
             }
         }
     });
-    changed |= ui
-        .checkbox(&mut s.tray_graph, "Traffic graph in the tray icon")
-        .changed();
+    changed |=
+        widgets::toggle_row(ui, &mut s.tray_graph, "Traffic graph in the tray icon", "").changed();
     if changed {
         if let Err(e) = s.save() {
             req.last_error = Some(format!("Saving settings: {e}"));
@@ -371,7 +371,7 @@ fn geo_section(ui: &mut egui::Ui, client: &Client, req: &mut Requests, b: &mut S
         .last_shown
         .is_none_or(|t| t.elapsed() > Duration::from_secs(2));
     b.last_shown = Some(Instant::now());
-    if fresh && b.geo_rx.is_none() && client.connected() {
+    if fresh && b.geo_rx.is_none() && client.connected() && !client.is_preview() {
         b.geo_rx = Some(client.send(Request::GetGeoStatus));
         b.geo_updating = false;
         b.geo_msg = None;
@@ -400,9 +400,8 @@ fn geo_section(ui: &mut egui::Ui, client: &Client, req: &mut Requests, b: &mut S
             b.geo_updating = false;
         }
     }
-    ui.add_space(16.0);
-    ui.heading("Geo data");
-    ui.add_space(8.0);
+    widgets::section(ui, "Geo data");
+    ui.add_space(theme::SM);
     let off = local_offset_min();
     let g = b.geo.clone().unwrap_or_default();
     ui.label(format!("geoip.dat: {}", fmt_geo(g.geoip.as_ref(), off)));
@@ -410,7 +409,10 @@ fn geo_section(ui: &mut egui::Ui, client: &Client, req: &mut Requests, b: &mut S
     ui.horizontal(|ui| {
         let can = client.connected() && b.geo_rx.is_none();
         if ui
-            .add_enabled(can, egui::Button::new("Update now"))
+            .add_enabled_ui(can, |ui| {
+                widgets::button(ui, "Update now", ButtonKind::Secondary)
+            })
+            .inner
             .clicked()
         {
             b.geo_rx = Some(client.send(Request::UpdateGeo));
@@ -450,20 +452,22 @@ fn backup_section(ui: &mut egui::Ui, client: &Client, b: &mut SettingsState) {
             b.import_rx = None;
         }
     }
-    ui.add_space(16.0);
-    ui.heading("Backup");
-    ui.add_space(8.0);
-    ui.checkbox(&mut b.include_passwords, "Include proxy passwords");
+    widgets::section(ui, "Backup");
+    ui.add_space(theme::SM);
+    widgets::toggle_row(ui, &mut b.include_passwords, "Include proxy passwords", "");
     if b.include_passwords {
         ui.colored_label(
-            BLOCK,
+            theme::palette(ui).warning,
             "The file will contain your proxy passwords in plain text.",
         );
     }
     ui.horizontal(|ui| {
         let snap = client.latest();
         if ui
-            .add_enabled(snap.is_some(), egui::Button::new("Export…"))
+            .add_enabled_ui(snap.is_some(), |ui| {
+                widgets::button(ui, "Export…", ButtonKind::Secondary)
+            })
+            .inner
             .clicked()
         {
             if let (Some(snap), Some(path)) =
@@ -477,7 +481,13 @@ fn backup_section(ui: &mut egui::Ui, client: &Client, b: &mut SettingsState) {
             }
         }
         let can = client.connected() && b.import_rx.is_none() && b.confirm.is_none();
-        if ui.add_enabled(can, egui::Button::new("Import…")).clicked() {
+        if ui
+            .add_enabled_ui(can, |ui| {
+                widgets::button(ui, "Import…", ButtonKind::Secondary)
+            })
+            .inner
+            .clicked()
+        {
             if let Some(path) = file_dialog::pick_open("TOML files (*.toml)") {
                 match read_import(&path) {
                     Ok(cfg) => {
@@ -490,27 +500,27 @@ fn backup_section(ui: &mut egui::Ui, client: &Client, b: &mut SettingsState) {
         }
     });
     if b.confirm.is_some() {
-        ui.add_space(6.0);
+        ui.add_space(theme::SM);
         ui.label(
             "Replace all groups, rules and proxies with this file? \
              A backup is kept as config.toml.bak.",
         );
         ui.horizontal(|ui| {
-            if ui.button("Yes").clicked() {
+            if widgets::button(ui, "Yes", ButtonKind::Danger).clicked() {
                 if let Some(cfg) = b.confirm.take() {
                     b.import_rx = Some(client.send(Request::ImportConfig(cfg)));
                     b.message = None;
                 }
             }
-            if ui.button("No").clicked() {
+            if widgets::button(ui, "No", ButtonKind::Secondary).clicked() {
                 b.confirm = None;
             }
         });
     }
     if let Some((bad, m)) = &b.message {
-        ui.add_space(6.0);
+        ui.add_space(theme::SM);
         if *bad {
-            ui.colored_label(BLOCK, m);
+            widgets::message(ui, m, MessageKind::Error);
         } else {
             ui.label(m);
         }
@@ -518,12 +528,15 @@ fn backup_section(ui: &mut egui::Ui, client: &Client, b: &mut SettingsState) {
 }
 
 fn updates_section(ui: &mut egui::Ui, s: &mut UiSettings, req: &mut Requests, u: &mut Updater) {
-    ui.add_space(16.0);
-    ui.heading("Updates");
-    ui.add_space(8.0);
-    if ui
-        .checkbox(&mut s.check_updates, "Check for updates automatically")
-        .changed()
+    widgets::section(ui, "Updates");
+    ui.add_space(theme::SM);
+    if widgets::toggle_row(
+        ui,
+        &mut s.check_updates,
+        "Check for updates automatically",
+        "",
+    )
+    .changed()
     {
         if let Err(e) = s.save() {
             req.last_error = Some(format!("Saving settings: {e}"));
@@ -532,7 +545,10 @@ fn updates_section(ui: &mut egui::Ui, s: &mut UiSettings, req: &mut Requests, u:
     ui.label(format!("Version {}", update::CURRENT));
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(!u.busy(), egui::Button::new("Check now"))
+            .add_enabled_ui(!u.busy(), |ui| {
+                widgets::button(ui, "Check now", ButtonKind::Secondary)
+            })
+            .inner
             .clicked()
         {
             u.check_now(ui.ctx());
@@ -543,7 +559,7 @@ fn updates_section(ui: &mut egui::Ui, s: &mut UiSettings, req: &mut Requests, u:
     });
     if let Some((bad, m)) = &u.manual_msg {
         if *bad {
-            ui.colored_label(update::ERROR_COLOR, m);
+            widgets::message(ui, m, MessageKind::Error);
         } else {
             ui.label(m);
         }
@@ -556,12 +572,14 @@ fn leak_section(ui: &mut egui::Ui, client: &Client, leak: &mut LeakState) {
         leak.check = None;
     }
     let running = leak.check.as_ref().is_some_and(|c| c.running());
-    ui.add_space(16.0);
-    ui.heading("Leak check");
-    ui.add_space(8.0);
+    widgets::section(ui, "Leak check");
+    ui.add_space(theme::SM);
     ui.horizontal(|ui| {
         if ui
-            .add_enabled(!running, egui::Button::new("Run leak check"))
+            .add_enabled_ui(!running, |ui| {
+                widgets::button(ui, "Run leak check", ButtonKind::Primary)
+            })
+            .inner
             .clicked()
         {
             leak.check = Some(LeakCheck::start(client));
@@ -576,11 +594,11 @@ fn leak_section(ui: &mut egui::Ui, client: &Client, leak: &mut LeakState) {
         ui.ctx().request_repaint_after(Duration::from_millis(250));
     }
     if let Some(v) = &leak.verdict {
-        ui.add_space(8.0);
+        ui.add_space(theme::SM);
         ui.label(
             egui::RichText::new(&v.headline)
                 .strong()
-                .color(level_color(v.level.clone())),
+                .color(level_color(theme::palette(ui), v.level.clone())),
         );
         for line in &v.lines {
             ui.label(line);
@@ -594,9 +612,16 @@ mod tests {
 
     #[test]
     fn level_colors() {
-        assert_eq!(level_color(Level::NoLeak), DIRECT);
-        assert_eq!(level_color(Level::Leak), BLOCK);
-        assert_eq!(level_color(Level::CantTell), egui::Color32::GRAY);
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                let palette = theme::palette(ui);
+                assert_eq!(level_color(palette, Level::NoLeak), palette.direct);
+                assert_eq!(level_color(palette, Level::Leak), palette.block);
+                assert_eq!(level_color(palette, Level::CantTell), palette.muted);
+            });
+        });
+        output.textures_delta.clear();
     }
 
     fn with_password() -> Config {

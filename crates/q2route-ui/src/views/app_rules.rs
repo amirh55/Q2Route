@@ -6,6 +6,7 @@ use q2route_core::ipc::StateSnapshot;
 use q2route_core::matchers::AppMatcher;
 
 use super::groups::ProcPicker;
+use crate::theme::{self, widgets, ButtonKind};
 use crate::{app::Requests, client::Client, file_dialog};
 
 pub fn pattern_key(app: &str) -> String {
@@ -86,15 +87,18 @@ impl AppRulesView {
         client: &Client,
         req: &mut Requests,
     ) {
-        ui.heading("App rules");
-        ui.weak("Rules apply to the app itself, not child processes. First matching enabled rule wins before groups.");
+        widgets::header(ui, "App rules", "Rules apply to the app itself, not child processes. First matching enabled rule wins before groups.");
         let Some(snap) = snap else { return };
         let ready = req.app_rules_ready() && client.connected();
-        let mut rules = req.app_rules().to_vec();
+        let mut rules = if client.is_preview() {
+            snap.config.app_rules.clone()
+        } else {
+            req.app_rules().to_vec()
+        };
         let mut changed = false;
         ui.add_enabled_ui(ready, |ui| {
             let mut app = None;
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 if ui.button("Add running process…").clicked() {
                     self.picking = Some(ProcPicker::new(client));
                 }
@@ -128,84 +132,92 @@ impl AppRulesView {
                 }
             }
             let mut remove = None;
-            egui::Grid::new("app_rules_table")
-                .striped(true)
-                .show(ui, |ui| {
-                    ui.strong("On");
-                    ui.strong("App");
-                    ui.strong("Route");
-                    ui.label("");
-                    ui.end_row();
-                    for (i, rule) in rules.iter_mut().enumerate() {
-                        let deleted = proxy_deleted(&snap.config, &rule.action);
-                        ui.scope(|ui| {
-                            if deleted {
-                                ui.visuals_mut().override_text_color =
-                                    Some(ui.visuals().error_fg_color);
-                            }
-                            changed |= ui.checkbox(&mut rule.enabled, "").changed();
-                        });
-                        let name = if rule.app.ends_with(['\\', '/']) {
-                            rule.app.clone()
-                        } else {
-                            rule.app
-                                .rsplit(['\\', '/'])
-                                .next()
-                                .unwrap_or(&rule.app)
-                                .to_string()
-                        };
-                        ui.scope(|ui| {
-                            if deleted {
-                                ui.visuals_mut().override_text_color =
-                                    Some(ui.visuals().error_fg_color);
-                            }
-                            ui.label(name).on_hover_text(&rule.app);
-                        });
-                        let label = match &rule.action {
-                            Action::Direct => "Direct".to_string(),
-                            Action::Block => "Block".to_string(),
-                            Action::Proxy(id) => snap
-                                .config
-                                .proxies
-                                .iter()
-                                .find(|p| &p.id == id)
-                                .map_or("proxy deleted".into(), |p| p.name.clone()),
-                        };
-                        ui.scope(|ui| {
-                            if deleted {
-                                ui.visuals_mut().override_text_color =
-                                    Some(ui.visuals().error_fg_color);
-                            }
-                            egui::ComboBox::from_id_salt(("app_route", i))
-                                .selected_text(label)
-                                .show_ui(ui, |ui| {
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut rule.action,
-                                            Action::Direct,
-                                            "Direct",
-                                        )
-                                        .changed();
-                                    for p in &snap.config.proxies {
+            widgets::card(ui, |ui| {
+                egui::Grid::new("app_rules_grid")
+                    .num_columns(4)
+                    .spacing([theme::MD, theme::SM])
+                    .show(ui, |ui| {
+                        ui.strong("On");
+                        ui.strong("App");
+                        ui.strong("Route");
+                        ui.label("");
+                        ui.end_row();
+                        for (i, rule) in rules.iter_mut().enumerate() {
+                            let deleted = proxy_deleted(&snap.config, &rule.action);
+                            ui.scope(|ui| {
+                                if deleted {
+                                    ui.visuals_mut().override_text_color =
+                                        Some(theme::palette(ui).error);
+                                }
+                                changed |= ui.checkbox(&mut rule.enabled, "").changed();
+                            });
+                            let name = if rule.app.ends_with(['\\', '/']) {
+                                rule.app.clone()
+                            } else {
+                                rule.app
+                                    .rsplit(['\\', '/'])
+                                    .next()
+                                    .unwrap_or(&rule.app)
+                                    .to_string()
+                            };
+                            ui.scope(|ui| {
+                                if deleted {
+                                    ui.visuals_mut().override_text_color =
+                                        Some(theme::palette(ui).error);
+                                }
+                                ui.label(name).on_hover_text(&rule.app);
+                            });
+                            let label = match &rule.action {
+                                Action::Direct => "Direct".to_string(),
+                                Action::Block => "Block".to_string(),
+                                Action::Proxy(id) => snap
+                                    .config
+                                    .proxies
+                                    .iter()
+                                    .find(|p| &p.id == id)
+                                    .map_or("proxy deleted".into(), |p| p.name.clone()),
+                            };
+                            ui.scope(|ui| {
+                                if deleted {
+                                    ui.visuals_mut().override_text_color =
+                                        Some(theme::palette(ui).error);
+                                }
+
+                                egui::ComboBox::from_id_salt(("app_route", i))
+                                    .selected_text(label)
+                                    .show_ui(ui, |ui| {
                                         changed |= ui
                                             .selectable_value(
                                                 &mut rule.action,
-                                                Action::Proxy(p.id.clone()),
-                                                &p.name,
+                                                Action::Direct,
+                                                "Direct",
                                             )
                                             .changed();
-                                    }
-                                    changed |= ui
-                                        .selectable_value(&mut rule.action, Action::Block, "Block")
-                                        .changed();
-                                });
-                        });
-                        if ui.button("Remove").clicked() {
-                            remove = Some(i);
+                                        for p in &snap.config.proxies {
+                                            changed |= ui
+                                                .selectable_value(
+                                                    &mut rule.action,
+                                                    Action::Proxy(p.id.clone()),
+                                                    &p.name,
+                                                )
+                                                .changed();
+                                        }
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut rule.action,
+                                                Action::Block,
+                                                "Block",
+                                            )
+                                            .changed();
+                                    });
+                            });
+                            if widgets::button(ui, "Remove", ButtonKind::Danger).clicked() {
+                                remove = Some(i);
+                            }
+                            ui.end_row();
                         }
-                        ui.end_row();
-                    }
-                });
+                    });
+            });
             if let Some(i) = remove {
                 rules.remove(i);
                 changed = true;
@@ -218,7 +230,7 @@ impl AppRulesView {
             ui.weak("Waiting for service state…");
         }
         if let Some(msg) = &self.message {
-            ui.colored_label(ui.visuals().error_fg_color, msg);
+            ui.colored_label(theme::palette(ui).error, msg);
         }
     }
 }
@@ -234,6 +246,36 @@ mod tests {
             action,
             enabled: true,
         }
+    }
+
+    #[test]
+    fn app_rules_render_as_compact_aligned_rows() {
+        let ctx = egui::Context::default();
+        let snap = crate::preview::snapshot();
+        let (client, _) = Client::preview(snap.clone(), |_| q2route_core::ipc::Response::Ok);
+        let mut view = AppRulesView::default();
+        let mut req = Requests::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                view.show(ui, Some(&snap), &client, &mut req);
+            });
+        });
+        output.textures_delta.clear();
+        let position = |name: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == name => Some(text.pos),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text: {name}"))
+        };
+        let first = position("browser.exe");
+        let second = position("sync.exe");
+        assert!((first.x - position("App").x).abs() < 1.0);
+        assert!((first.x - second.x).abs() < 1.0);
+        assert!(second.y > first.y && second.y - first.y < 40.0);
     }
 
     #[test]

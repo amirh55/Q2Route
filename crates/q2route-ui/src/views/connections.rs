@@ -15,13 +15,20 @@ use tokio::sync::oneshot;
 
 use crate::app::Requests;
 use crate::client::Client;
+use crate::theme::{self, widgets};
 use crate::views::dashboard;
 
 const POLL: Duration = Duration::from_secs(1);
-const ROW_HEIGHT: f32 = 20.0;
+const ROW_HEIGHT: f32 = theme::ROW_HEIGHT;
+
+#[cfg(test)]
+#[test]
+fn connection_rows_use_design_system_height() {
+    assert_eq!(ROW_HEIGHT, 28.0);
+}
 /// Column widths: App, PID, Destination, Proto, Route, Group, Why, up, down, Duration.
 const COLS: [f32; 10] = [
-    110.0, 50.0, 250.0, 40.0, 90.0, 100.0, 130.0, 62.0, 62.0, 62.0,
+    110.0, 50.0, 250.0, 40.0, 90.0, 100.0, 130.0, 62.0, 62.0, 90.0,
 ];
 const HEADERS: [&str; 10] = [
     "App",
@@ -142,6 +149,23 @@ pub struct ConnectionsView {
 }
 
 impl ConnectionsView {
+    /// Synthetic data only; preview clients never poll IPC.
+    pub fn preview(conns: Vec<ConnInfo>) -> Self {
+        let mut view = Self::default();
+        view.replace_connections(conns);
+        view
+    }
+
+    /// Synthetic preview state: show an expanded app including ended children.
+    pub fn preview_expand_first(&mut self) {
+        self.filter.active_only = false;
+        self.cache
+            .update(&self.conns, self.generation, &self.filter, &self.expanded);
+        if let Some(group) = self.cache.groups.first() {
+            self.expanded.insert(group.key.clone());
+        }
+    }
+
     /// Called only on a received refresh, not every paint frame.
     fn replace_connections(&mut self, conns: Vec<ConnInfo>) -> bool {
         if self.conns == conns {
@@ -188,10 +212,16 @@ impl ConnectionsView {
         client: &Client,
         req: &mut Requests,
     ) {
-        self.poll(ui.ctx(), client, req);
-        ui.horizontal(|ui| {
+        widgets::header(ui, "Connections", "");
+        if !client.is_preview() {
+            self.poll(ui.ctx(), client, req);
+        }
+        ui.horizontal_wrapped(|ui| {
             ui.label("Search:");
-            ui.text_edit_singleline(&mut self.filter.text);
+            ui.add(
+                egui::TextEdit::singleline(&mut self.filter.text)
+                    .desired_width(ui.available_width().min(COLS[2])),
+            );
             ui.checkbox(&mut self.filter.active_only, "Active only");
         });
         ui.horizontal(|ui| {
@@ -215,9 +245,9 @@ impl ConnectionsView {
         }
         ui.label(format!("{} connections shown", self.cache.filtered.len()));
         ui.separator();
-        ui.spacing_mut().item_spacing.x = 6.0;
+        ui.spacing_mut().item_spacing.x = theme::SM;
         let now = now_ms();
-        let scroll_h = (ui.available_height() - 24.0).max(ROW_HEIGHT);
+        let scroll_h = (ui.available_height() - theme::XL).max(ROW_HEIGHT);
         let grouped = self.mode == ViewMode::ByApp;
         // Both views virtualize fixed-height rows. Only visible rows format labels.
         let flat_rows = &self.cache.filtered;
@@ -230,6 +260,10 @@ impl ConnectionsView {
         egui::ScrollArea::horizontal()
             .id_salt("connections_table")
             .show(ui, |ui| {
+                // Reserve the full table before laying out cells. Otherwise the last
+                // cell inherits the viewport's remaining width and truncates even
+                // though the outer scroll area supports horizontal scrolling.
+                ui.set_min_width(COLS.iter().sum::<f32>() + theme::SM * (COLS.len() - 1) as f32);
                 ui.horizontal(|ui| {
                     for (h, w) in HEADERS.iter().zip(COLS) {
                         ui.add_sized(
@@ -241,7 +275,7 @@ impl ConnectionsView {
                 egui::ScrollArea::vertical()
                     .id_salt(("connections_rows", grouped))
                     .auto_shrink([true, false])
-                    .max_height((scroll_h - ROW_HEIGHT - 12.0).max(ROW_HEIGHT))
+                    .max_height((scroll_h - ROW_HEIGHT - theme::MD).max(ROW_HEIGHT))
                     .show_rows(ui, ROW_HEIGHT, len, |ui, range| {
                         // Explicit row height prevents long paths from breaking virtualization.
                         for index in range {
@@ -313,7 +347,7 @@ fn parent_row(
         Some(route) => route_label(route),
     };
     let cells = [
-        format!("{} {}", if expanded { "-" } else { "+" }, g.exe),
+        g.exe.clone(),
         g.key.pid.to_string(),
         format!("{} active / {} total", g.active, g.total),
         String::new(),
@@ -327,10 +361,53 @@ fn parent_row(
     ];
     let inner = ui.horizontal(|ui| {
         for (i, (text, width)) in cells.into_iter().zip(COLS).enumerate() {
-            let response = ui.add_sized(
-                [width, ROW_HEIGHT],
-                egui::Label::new(RichText::new(text).strong()).truncate(),
-            );
+            let response = ui
+                .allocate_ui_with_layout(
+                    egui::vec2(width, ROW_HEIGHT),
+                    egui::Layout::left_to_right(egui::Align::Center),
+                    |ui| {
+                        ui.set_min_width(width);
+                        if i == 0 {
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                            let c = rect.center();
+                            let points = if expanded {
+                                vec![
+                                    c + egui::vec2(-4.0, -2.0),
+                                    c + egui::vec2(4.0, -2.0),
+                                    c + egui::vec2(0.0, 3.0),
+                                ]
+                            } else {
+                                vec![
+                                    c + egui::vec2(-2.0, -4.0),
+                                    c + egui::vec2(3.0, 0.0),
+                                    c + egui::vec2(-2.0, 4.0),
+                                ]
+                            };
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                points,
+                                theme::palette(ui).secondary,
+                                egui::Stroke::NONE,
+                            ));
+                        }
+                        if i == 4 {
+                            if let Some(route) = &g.route {
+                                widgets::route_badge(ui, route, &text);
+                            } else {
+                                widgets::status(ui, &text, theme::palette(ui).secondary);
+                            }
+                        } else {
+                            let text = RichText::new(text).strong();
+                            let text = if matches!(i, 1 | 7..=9) {
+                                text.monospace()
+                            } else {
+                                text
+                            };
+                            ui.add(egui::Label::new(text).truncate());
+                        }
+                    },
+                )
+                .response;
             if i == 0 {
                 response.on_hover_text(&g.exe_path);
             } else if i == 9 {
@@ -343,8 +420,32 @@ fn parent_row(
         ui.make_persistent_id(("app_parent", &g.key)),
         egui::Sense::click(),
     );
+    row_finish(ui, &response);
     response.context_menu(|ui| internet_menu(ui, &g.exe, &g.exe_path, snap.is_some(), client, req));
     response.clicked()
+}
+
+fn row_finish(ui: &egui::Ui, response: &egui::Response) {
+    let palette = theme::palette(ui);
+    if response.hovered() {
+        ui.painter().rect_stroke(
+            response.rect,
+            egui::CornerRadius::ZERO,
+            egui::Stroke::new(
+                ui.visuals().widgets.noninteractive.bg_stroke.width,
+                palette.border,
+            ),
+            egui::StrokeKind::Inside,
+        );
+    }
+    ui.painter().hline(
+        response.rect.x_range(),
+        response.rect.bottom(),
+        egui::Stroke::new(
+            ui.visuals().widgets.noninteractive.bg_stroke.width,
+            palette.border,
+        ),
+    );
 }
 
 fn group_name(snap: Option<&StateSnapshot>, c: &ConnInfo) -> String {
@@ -378,11 +479,7 @@ fn row(
     let proto = format!("{:?}", c.proto).to_uppercase();
     let dur = duration_label(c.ended_ms.unwrap_or(now).saturating_sub(c.started_ms));
     let cells = [
-        if indent {
-            format!("    {}", c.exe)
-        } else {
-            c.exe.clone()
-        },
+        c.exe.clone(),
         c.pid.to_string(),
         dest,
         proto,
@@ -394,12 +491,31 @@ fn row(
         dur,
     ];
     let inner = ui.horizontal(|ui| {
-        for (text, w) in cells.into_iter().zip(COLS) {
-            let mut t = RichText::new(text);
-            if ended {
-                t = t.weak();
-            }
-            ui.add_sized([w, ROW_HEIGHT], egui::Label::new(t).truncate());
+        for (i, (text, w)) in cells.into_iter().zip(COLS).enumerate() {
+            ui.allocate_ui_with_layout(
+                egui::vec2(w, ROW_HEIGHT),
+                egui::Layout::left_to_right(egui::Align::Center),
+                |ui| {
+                    ui.set_min_width(w);
+                    if i == 4 {
+                        widgets::route_badge(ui, &c.route, &text);
+                    } else {
+                        if i == 0 && indent {
+                            ui.add_space(theme::LG);
+                        }
+                        let mut t = RichText::new(text);
+                        if ended {
+                            t = t.color(theme::palette(ui).muted);
+                        } else if indent {
+                            t = t.color(theme::palette(ui).secondary);
+                        }
+                        if matches!(i, 1 | 7..=9) {
+                            t = t.monospace();
+                        }
+                        ui.add(egui::Label::new(t).truncate());
+                    }
+                },
+            );
         }
     });
     let resp = ui.interact(
@@ -407,6 +523,7 @@ fn row(
         ui.make_persistent_id(("conn_row", c.id)),
         egui::Sense::click(),
     );
+    row_finish(ui, &resp);
     let mut pick = None;
     resp.context_menu(|ui| pick = menu(ui, c, snap, client, req));
     pick
@@ -519,6 +636,170 @@ fn menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn preview_expansion_includes_ended_children() {
+        let mut view = ConnectionsView::preview(vec![
+            conn("demo.exe", None, "127.0.0.1:443", None, false),
+            conn("demo.exe", None, "127.0.0.1:443", None, true),
+        ]);
+        view.preview_expand_first();
+        view.cache
+            .update(&view.conns, view.generation, &view.filter, &view.expanded);
+        assert!(!view.filter.active_only);
+        assert_eq!(view.expanded.len(), 1);
+        assert_eq!(view.cache.rows.len(), 3);
+    }
+
+    #[test]
+    fn duration_is_fully_visible_after_horizontal_scroll_at_1200px() {
+        for mode in [ViewMode::ByApp, ViewMode::AllConnections] {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx, crate::settings::Theme::Dark);
+            let (client, _) = Client::preview(crate::preview::snapshot(), |_| Response::Ok);
+            let mut req = Requests::default();
+            let mut c = conn("demo.exe", None, "127.0.0.1:443", None, true);
+            c.ended_ms = Some(11_640_000);
+            let mut view = ConnectionsView::preview(vec![c]);
+            view.filter.active_only = false;
+            view.mode = mode;
+            let mut output = None;
+            for frame in 0..4 {
+                output = Some(ctx.run_ui(
+                    egui::RawInput {
+                        screen_rect: Some(egui::Rect::from_min_size(
+                            egui::Pos2::ZERO,
+                            egui::vec2(1200.0, 800.0),
+                        )),
+                        events: if frame == 1 {
+                            vec![
+                                egui::Event::PointerMoved(egui::pos2(700.0, 350.0)),
+                                egui::Event::MouseWheel {
+                                    unit: egui::MouseWheelUnit::Point,
+                                    delta: egui::vec2(-10_000.0, 0.0),
+                                    phase: egui::TouchPhase::Move,
+                                    source: egui::MouseWheelSource::Unknown,
+                                    modifiers: egui::Modifiers::NONE,
+                                },
+                            ]
+                        } else {
+                            vec![]
+                        },
+                        ..Default::default()
+                    },
+                    |ui| {
+                        egui::Panel::left("sidebar")
+                            .exact_size(220.0)
+                            .show(ui, |_| {});
+                        egui::CentralPanel::default().show(ui, |ui| {
+                            view.show(ui, None, &client, &mut req);
+                        });
+                    },
+                ));
+                output.as_mut().unwrap().textures_delta.clear();
+            }
+            let output = output.unwrap();
+            for needle in if mode == ViewMode::AllConnections {
+                vec!["Duration", "3h 14m"]
+            } else {
+                vec!["Duration"]
+            } {
+                let shape = output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == needle => {
+                            Some((shape.clip_rect, text))
+                        }
+                        _ => None,
+                    })
+                    .unwrap_or_else(|| panic!("missing {needle} in {mode:?}"));
+                assert!(!shape.1.galley.elided, "{needle} truncated in {mode:?}");
+                let rect = shape.1.galley.rect.translate(shape.1.pos.to_vec2());
+                assert!(
+                    shape.0.contains_rect(rect),
+                    "{needle} clipped in {mode:?}: {rect:?} vs {:?}",
+                    shape.0
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn ended_connection_text_is_weaker_than_active_children() {
+        for selected in [crate::settings::Theme::Dark, crate::settings::Theme::Light] {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx, selected);
+            let (client, _) = Client::preview(crate::preview::snapshot(), |_| Response::Ok);
+            let mut req = Requests::default();
+            let mut active = conn("active.exe", None, "127.0.0.1:443", None, false);
+            let mut ended = active.clone();
+            ended.exe = "ended.exe".into();
+            ended.id = 2;
+            ended.ended_ms = Some(10);
+            active.id = 1;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    row(ui, &active, None, 100, &client, &mut req, true);
+                    row(ui, &ended, None, 100, &client, &mut req, true);
+                });
+            });
+            output.textures_delta.clear();
+            let color = |name: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == name => {
+                            Some(text.galley.job.sections[0].format.color)
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let palette = match selected {
+                crate::settings::Theme::Dark => theme::Palette::DARK,
+                _ => theme::Palette::LIGHT,
+            };
+            assert!(
+                theme::contrast_ratio(color("ended.exe"), palette.background)
+                    < theme::contrast_ratio(color("active.exe"), palette.background)
+            );
+        }
+    }
+
+    #[test]
+    fn connection_cells_keep_header_column_offsets() {
+        let ctx = egui::Context::default();
+        let snap = crate::preview::snapshot();
+        let (client, _) = Client::preview(snap, |_| Response::Ok);
+        let mut req = Requests::default();
+        let c = conn("a.exe", Some("example.test"), "127.0.0.1:443", None, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = theme::SM;
+                row(ui, &c, None, 100, &client, &mut req, false);
+            });
+        });
+        output.textures_delta.clear();
+        let text_x = |needle: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == needle => Some(text.pos.x),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text: {needle}"))
+        };
+        let app_x = text_x("a.exe");
+        assert!((text_x("1") - app_x - COLS[0] - theme::SM).abs() < 1.0);
+        assert!(
+            (text_x("example.test 127.0.0.1:443") - app_x - COLS[0] - COLS[1] - 2.0 * theme::SM)
+                .abs()
+                < 1.0
+        );
+    }
 
     #[test]
     fn grouped_view_is_default_and_session_mode_is_retained() {

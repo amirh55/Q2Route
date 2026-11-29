@@ -28,6 +28,32 @@ struct Shared {
 pub struct Client {
     tx: mpsc::UnboundedSender<Job>,
     shared: Arc<Shared>,
+    preview: Option<Arc<Mutex<PreviewTransport>>>,
+}
+
+/// In-memory request recorder. No runtime, thread, socket or pipe is created.
+#[derive(Clone)]
+pub struct PreviewClient(Arc<Mutex<PreviewTransport>>);
+
+struct PreviewTransport {
+    requests: Vec<Request>,
+    responses: VecDeque<Response>,
+    responder: fn(&Request) -> Response,
+}
+
+impl PreviewClient {
+    pub fn take_requests(&self) -> Vec<Request> {
+        std::mem::take(&mut self.0.lock().expect("preview lock").requests)
+    }
+
+    /// Override the next canned response, useful for deterministic view tests.
+    pub fn queue_response(&self, response: Response) {
+        self.0
+            .lock()
+            .expect("preview lock")
+            .responses
+            .push_back(response);
+    }
 }
 
 impl Client {
@@ -46,13 +72,56 @@ impl Client {
                 rt.block_on(run(name, rx, sh));
             })
             .expect("spawn ipc thread");
-        Client { tx, shared }
+        Client {
+            tx,
+            shared,
+            preview: None,
+        }
+    }
+
+    /// Explicit offline seam: does not call `connect` or spawn any work.
+    pub fn preview(
+        snapshot: StateSnapshot,
+        responder: fn(&Request) -> Response,
+    ) -> (Client, PreviewClient) {
+        let (tx, _rx) = mpsc::unbounded_channel();
+        let shared = Arc::new(Shared {
+            connected: AtomicBool::new(true),
+            latest: Mutex::new(Some(snapshot)),
+        });
+        let transport = Arc::new(Mutex::new(PreviewTransport {
+            requests: Vec::new(),
+            responses: VecDeque::new(),
+            responder,
+        }));
+        (
+            Client {
+                tx,
+                shared,
+                preview: Some(transport.clone()),
+            },
+            PreviewClient(transport),
+        )
+    }
+
+    pub fn is_preview(&self) -> bool {
+        self.preview.is_some()
     }
 
     /// Sends `r`; the receiver yields its `Response`, or
     /// `Response::Error("disconnected")` if the pipe is not (or no longer) connected.
     pub fn send(&self, r: Request) -> oneshot::Receiver<Response> {
         let (tx, rx) = oneshot::channel();
+        if let Some(preview) = &self.preview {
+            let mut preview = preview.lock().expect("preview lock");
+            let response = preview
+                .responses
+                .pop_front()
+                .unwrap_or_else(|| (preview.responder)(&r));
+            preview.requests.push(r);
+            let _ = tx.send(response);
+            return rx;
+        }
         if let Err(mpsc::error::SendError((_, tx))) = self.tx.send((r, tx)) {
             let _ = tx.send(disconnected());
         }

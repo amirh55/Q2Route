@@ -4,12 +4,16 @@ pub mod app;
 pub mod client;
 pub mod dpi_guard;
 pub mod file_dialog;
+pub mod icons;
 pub mod leak;
+pub mod preview;
 pub mod settings;
+pub mod theme;
 pub mod tray;
 pub mod tray_icon_render;
 pub mod update;
 pub mod views;
+pub mod widgets;
 
 /// Formats a byte rate: `512 B/s`, `120 KB/s`, `2.4 MB/s` (decimal units).
 pub fn format_speed(bps: u64) -> String {

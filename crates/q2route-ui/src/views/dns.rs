@@ -3,12 +3,13 @@
 
 use std::net::SocketAddr;
 
-use eframe::egui::{self, Color32};
+use eframe::egui;
 use q2route_core::config::DnsSettings;
 use q2route_core::ipc::{Request, Response, StateSnapshot};
 use tokio::sync::oneshot;
 
 use crate::client::Client;
+use crate::theme::{self, widgets, ButtonKind};
 use crate::views::groups::{join_entries, split_entries};
 
 /// True when `s` is a usable `ip:port` resolver address.
@@ -108,45 +109,51 @@ impl DnsView {
         let form = self
             .form
             .get_or_insert_with(|| Form::from_settings(current));
-        ui.heading("DNS");
-        ui.add_space(6.0);
-        ui.label(EXPLANATION);
-        ui.add_space(8.0);
+        widgets::header(ui, "DNS", EXPLANATION);
+        ui.add_space(theme::SM);
         let busy = matches!(self.pending, Pending::Waiting(..));
-        ui.horizontal(|ui| {
-            ui.label("Proxy resolver");
+        widgets::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                ui.label("Proxy resolver");
+                ui.add(
+                    egui::TextEdit::singleline(&mut form.proxy_resolver)
+                        .desired_width(theme::XL * 7.5)
+                        .hint_text("1.1.1.1:53"),
+                );
+            });
+            let ok = resolver_ok(&form.proxy_resolver);
+            if !ok {
+                ui.colored_label(theme::palette(ui).error, "Use ip:port, e.g. 1.1.1.1:53");
+            }
+            ui.add_space(theme::SM);
+            ui.label("Names always resolved directly");
             ui.add(
-                egui::TextEdit::singleline(&mut form.proxy_resolver)
-                    .desired_width(180.0)
-                    .hint_text("1.1.1.1:53"),
+                egui::TextEdit::multiline(&mut form.direct_names)
+                    .desired_rows(2)
+                    .desired_width(f32::INFINITY)
+                    .hint_text("vpn.example.com"),
             );
+            ui.weak(direct_names_hint(&s.proxy_servers));
         });
-        let ok = resolver_ok(&form.proxy_resolver);
-        if !ok {
-            ui.colored_label(ui.visuals().error_fg_color, "Use ip:port, e.g. 1.1.1.1:53");
-        }
-        ui.add_space(6.0);
-        ui.label("Names always resolved directly");
-        ui.add(
-            egui::TextEdit::multiline(&mut form.direct_names)
-                .desired_rows(2)
-                .desired_width(f32::INFINITY)
-                .hint_text("vpn.example.com"),
-        );
-        ui.weak(direct_names_hint(&s.proxy_servers));
         let save = ui
-            .add_enabled(ok && !busy, egui::Button::new("Save"))
+            .add_enabled_ui(resolver_ok(&form.proxy_resolver) && !busy, |ui| {
+                widgets::button(ui, "Save", ButtonKind::Primary)
+            })
+            .inner
             .clicked();
-        ui.add_space(8.0);
+        ui.add_space(theme::SM);
         let mut block = current.block_doh;
         let block_clicked = ui
-            .add_enabled(
-                !busy,
-                egui::Checkbox::new(&mut block, "Block DoH/DoT for proxied apps"),
-            )
+            .add_enabled_ui(!busy, |ui| {
+                widgets::toggle_row(ui, &mut block, "Block DoH/DoT for proxied apps", "")
+            })
+            .inner
             .changed();
         let flush = ui
-            .add_enabled(!busy, egui::Button::new("Flush DNS cache"))
+            .add_enabled_ui(!busy, |ui| {
+                widgets::button(ui, "Flush DNS cache", ButtonKind::Secondary)
+            })
+            .inner
             .clicked();
         if busy {
             // A pending result is never replaced by another request.
@@ -168,10 +175,10 @@ impl DnsView {
                 ui.spinner();
             }
             Pending::Done(Ok(t)) => {
-                ui.colored_label(Color32::from_rgb(0x66, 0xbb, 0x6a), *t);
+                ui.colored_label(theme::palette(ui).direct, *t);
             }
             Pending::Done(Err(e)) => {
-                ui.colored_label(ui.visuals().error_fg_color, e);
+                ui.colored_label(theme::palette(ui).error, e);
             }
         }
     }
