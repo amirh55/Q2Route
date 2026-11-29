@@ -13,6 +13,7 @@ use tokio_util::sync::CancellationToken;
 fn snapshot() -> StateSnapshot {
     StateSnapshot {
         running: true,
+        kill_switch_active: false,
         config: Config::seed(),
         groups: Default::default(),
         proxy_up: Default::default(),
