@@ -6,7 +6,13 @@ impl SecretCodec for Fake {
     fn seal(&self, plain: &str) -> Result<String, String> {
         Ok(format!("fake:{}", plain.chars().rev().collect::<String>()))
     }
+    fn validate_sealed(&self, sealed: &str) -> bool {
+        sealed.starts_with("fake:")
+    }
     fn open(&self, sealed: &str) -> Result<String, String> {
+        if sealed == "fake:foreign-test-blob" {
+            return Err("foreign key".into());
+        }
         sealed
             .strip_prefix("fake:")
             .map(|s| s.chars().rev().collect())
@@ -58,7 +64,7 @@ fn unreadable_import_blob_survives_save_and_can_be_replaced() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("test.toml");
     let mut config = Config::seed();
-    config.proxies[0].password_enc = Some("dpapi:foreign-test-blob".into());
+    config.proxies[0].password_enc = Some("fake:foreign-test-blob".into());
     let mut imported = Config::parse(&toml::to_string(&config).unwrap()).unwrap();
     imported.open_secrets(&Fake);
     assert!(imported.proxies[0].password.is_none());

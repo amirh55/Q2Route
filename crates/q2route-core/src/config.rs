@@ -12,6 +12,13 @@ pub type GroupId = String;
 pub trait SecretCodec {
     fn seal(&self, plain: &str) -> Result<String, String>;
     fn open(&self, sealed: &str) -> Result<String, String>;
+
+    /// Accept only this codec's storage envelope, never arbitrary plaintext.
+    /// Codecs supporting foreign/unreadable blobs must override this with
+    /// format-only validation so valid ciphertext survives unavailable keys.
+    fn validate_sealed(&self, sealed: &str) -> bool {
+        self.open(sealed).is_ok()
+    }
 }
 
 struct NoSecretCodec;
@@ -28,7 +35,9 @@ impl SecretCodec for NoSecretCodec {
 pub enum ConfigError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("parse error: {0}")]
+    // TOML diagnostics include source excerpts and invalid values. Never display
+    // the underlying error in IPC/UI diagnostics, even for type errors.
+    #[error("parse error: invalid TOML configuration")]
     Parse(#[from] toml::de::Error),
     #[error("serialize error: {0}")]
     Serialize(#[from] toml::ser::Error),
@@ -599,6 +608,13 @@ impl Config {
                         .seal(&plain)
                         .map_err(|_| ConfigError::Invalid("secret sealing failed".into()))?,
                 );
+            }
+            if let Some(sealed) = &p.password_enc {
+                if !codec.validate_sealed(sealed) {
+                    return Err(ConfigError::Invalid(
+                        "invalid protected secret format".into(),
+                    ));
+                }
             }
         }
         // Config/ProxyProfile serialize runtime status for IPC. Convert the disk
