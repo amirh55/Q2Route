@@ -75,7 +75,7 @@ fn init_logging(console: bool) -> Option<WorkerGuard> {
 /// Runs the engine and the pipe server until `stop` fires. Routing is
 /// resumed iff it was running at the last shutdown.
 async fn serve(stop: CancellationToken) -> Result<()> {
-    let engine = Arc::new(Engine::new(config_path())?);
+    let engine = Arc::new(Engine::new_native(config_path())?);
     if engine.last_running() {
         if let Err(e) = engine.start().await {
             tracing::error!("cannot start routing: {e}");
@@ -308,21 +308,56 @@ fn uninstall() -> Result<()> {
             std::thread::sleep(Duration::from_millis(250));
         }
     }
+    // Revoke all owned policy only after the service is quiescent, so it
+    // cannot reinstall filters concurrently during uninstall.
+    if svc.query_status()?.current_state != ServiceState::Stopped {
+        return Err("service did not stop; kill switch policy left intact".into());
+    }
+    clear_kill_switch()?;
     svc.delete()?;
     println!("service {SERVICE_NAME} removed");
     remove_firewall_rule();
     Ok(())
 }
 
-const USAGE: &str = "usage: q2route-service <install | uninstall | run | console>";
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Install,
+    Uninstall,
+    Run,
+    Console,
+    KillSwitchOff,
+}
+
+fn parse_command(args: &[&str]) -> Option<Command> {
+    match args {
+        ["install"] => Some(Command::Install),
+        ["uninstall"] => Some(Command::Uninstall),
+        ["run"] => Some(Command::Run),
+        ["console"] => Some(Command::Console),
+        ["killswitch", "off"] => Some(Command::KillSwitchOff),
+        _ => None,
+    }
+}
+
+/// Emergency recovery never loads configuration or contacts the service.
+fn clear_kill_switch() -> Result<()> {
+    use q2route_service::kill_switch::{NativeWfp, Wfp};
+    NativeWfp.remove_all()
+}
+
+const USAGE: &str = "usage: q2route-service <install | uninstall | run | console | killswitch off>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
-    let r = match cmd.as_str() {
-        "install" => install(),
-        "uninstall" => uninstall(),
-        "console" => console(),
-        "run" => {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = match parse_command(&refs) {
+        Some(Command::Install) => install(),
+        Some(Command::Uninstall) => uninstall(),
+        Some(Command::Console) => console(),
+        Some(Command::KillSwitchOff) => clear_kill_switch(),
+        Some(Command::Run) => {
             let _guard = init_logging(false);
             service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(Into::into)
         }
@@ -341,6 +376,23 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emergency_cleanup_parsing_is_exact_and_standalone() {
+        assert_eq!(
+            parse_command(&["killswitch", "off"]),
+            Some(Command::KillSwitchOff)
+        );
+        for args in [
+            vec!["killswitch"],
+            vec!["killswitch", "on"],
+            vec!["killswitch", "off", "extra"],
+            vec!["run", "extra"],
+        ] {
+            assert_eq!(parse_command(&args), None);
+        }
+        assert_eq!(parse_command(&["uninstall"]), Some(Command::Uninstall));
+    }
 
     #[test]
     fn firewall_add_command() {
