@@ -33,7 +33,10 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
 Source: "{#StageDir}\q2route.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\q2route-service.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "{#StageDir}\WinDivert.dll"; DestDir: "{app}"; Flags: ignoreversion
-Source: "{#StageDir}\WinDivert64.sys"; DestDir: "{app}"; Flags: ignoreversion
+; The kernel keeps the driver file locked while WinDivert is loaded (it can
+; outlive our service). Compare versions instead of always overwriting, so an
+; identical driver is skipped; a newer one is replaced at the next reboot.
+Source: "{#StageDir}\WinDivert64.sys"; DestDir: "{app}"; Flags: restartreplace uninsrestartdelete
 Source: "{#StageDir}\WinDivert-LICENSE.txt"; DestDir: "{app}"; Flags: ignoreversion
 ; Copy of the new service exe so PrepareToInstall can remove an old service before files are replaced.
 Source: "{#StageDir}\q2route-service.exe"; DestDir: "{tmp}"; Flags: dontcopy
