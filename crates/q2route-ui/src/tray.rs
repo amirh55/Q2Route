@@ -251,6 +251,7 @@ mod tests {
     fn snap(running: bool) -> StateSnapshot {
         StateSnapshot {
             running,
+            kill_switch_active: false,
             config: Config::seed(),
             groups: Default::default(),
             proxy_up: Default::default(),

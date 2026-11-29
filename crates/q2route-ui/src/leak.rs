@@ -639,6 +639,7 @@ mod tests {
         async fn state(&self) -> Option<StateSnapshot> {
             self.running.map(|running| StateSnapshot {
                 running,
+                kill_switch_active: false,
                 config: Config::seed(),
                 groups: HashMap::new(),
                 proxy_up: HashMap::new(),
