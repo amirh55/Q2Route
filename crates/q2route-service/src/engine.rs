@@ -61,7 +61,7 @@ struct Inner {
     config_path: PathBuf,
     wfp: Arc<dyn Wfp>,
     blocks_installed: AtomicBool,
-    permit: Mutex<Option<Box<dyn Permit>>>,
+    permit: Mutex<PermitState>,
     fake_routing: bool,
     geo: GeoCache,
     shared: Arc<Shared>,
@@ -88,6 +88,21 @@ struct Running {
     sniff: Arc<Handle>,
 }
 
+#[derive(Default)]
+struct PermitState {
+    guard: Option<Box<dyn Permit>>,
+    terminated: bool,
+}
+
+impl PermitState {
+    fn take(&mut self) {
+        self.guard.take();
+    }
+    fn is_none(&self) -> bool {
+        self.guard.is_none()
+    }
+}
+
 struct RoutingExit(std::sync::Weak<Inner>);
 
 impl Drop for RoutingExit {
@@ -95,6 +110,7 @@ impl Drop for RoutingExit {
         if let Some(inner) = self.0.upgrade() {
             let mut permit = mutex(&inner.permit);
             permit.take();
+            permit.terminated = true;
             inner.running.store(false, Ordering::SeqCst);
         }
     }
@@ -188,7 +204,7 @@ impl Engine {
                 config_path,
                 wfp,
                 blocks_installed: AtomicBool::new(installed),
-                permit: Mutex::new(None),
+                permit: Mutex::new(PermitState::default()),
                 fake_routing,
                 geo,
                 shared,
@@ -261,15 +277,24 @@ impl Inner {
             run = self.run.lock().await;
         }
         let _g = self.cfg_lock.lock().await;
-        if self.fake_routing {
-            if self.blocks_installed.load(Ordering::SeqCst) {
-                *mutex(&self.permit) = Some(self.wfp.open_permit()?);
-            }
-            self.running.store(true, Ordering::SeqCst);
-            return Ok(());
-        }
         let path = self.config_path.clone();
         let cfg = tokio::task::spawn_blocking(move || Config::load(&path)).await??;
+        let old = self.relay().cfg.load_full();
+        let rules = self.geo.compile(&cfg)?;
+        if let Err(e) = self.apply_blocks(&cfg) {
+            self.restore_blocks(&old)?;
+            return Err(e);
+        }
+        mutex(&self.permit).terminated = false;
+        if self.fake_routing {
+            if let Err(e) = self.publish_routing() {
+                self.restore_blocks(&old)?;
+                return Err(e);
+            }
+            self.relay().rules.store(Arc::new(rules));
+            self.relay().cfg.store(Arc::new(cfg));
+            return Ok(());
+        }
         // Pick up a geoip.dat that v2rayN updated since the last start.
         let procs = tokio::task::spawn_blocking(winapi::list_processes).await?;
         self.geo.reload(&procs);
@@ -395,25 +420,10 @@ impl Inner {
             dns,
             sniff,
         });
-        let permit = if self.blocks_installed.load(Ordering::SeqCst) {
-            match self.wfp.open_permit() {
-                Ok(permit) => Some(permit),
-                Err(e) => {
-                    drop(run);
-                    self.stop_routing().await?;
-                    return Err(e);
-                }
-            }
-        } else {
-            None
-        };
-        {
-            let mut slot = mutex(&self.permit);
-            if run.as_ref().is_some_and(|r| r.relay.is_finished()) {
-                return Err("relay ended during startup".into());
-            }
-            *slot = permit;
-            self.running.store(true, Ordering::SeqCst);
+        if let Err(e) = self.publish_routing() {
+            drop(run);
+            self.stop_routing().await?;
+            return Err(e);
         }
         tracing::info!("routing started (relay port {relay_port})");
         Ok(())
@@ -529,24 +539,10 @@ impl Inner {
         let changed = old.settings.kill_switch != next.settings.kill_switch
             || old.settings.kill_switch_allow_lan != next.settings.kill_switch_allow_lan
             || old.settings.kill_switch_apps != next.settings.kill_switch_apps;
-        let mut permit = None;
         if changed {
-            if next.settings.kill_switch {
-                self.wfp
-                    .install_blocks(&BlockSpec::from_settings(&next.settings))?;
-                self.blocks_installed.store(true, Ordering::SeqCst);
-                if self.running.load(Ordering::SeqCst) {
-                    match self.wfp.open_permit() {
-                        Ok(p) => permit = Some(p),
-                        Err(e) => {
-                            self.restore_blocks(&old)?;
-                            return Err(e);
-                        }
-                    }
-                }
-            } else {
-                self.wfp.remove_all()?;
-                self.blocks_installed.store(false, Ordering::SeqCst);
+            if let Err(e) = self.apply_blocks(&next) {
+                self.restore_blocks(&old)?;
+                return Err(e);
             }
         }
         let path = self.config_path.clone();
@@ -554,7 +550,6 @@ impl Inner {
         let next = match saved {
             Ok(Ok(next)) => next,
             error => {
-                drop(permit);
                 if changed {
                     self.restore_blocks(&old)?;
                 }
@@ -565,14 +560,6 @@ impl Inner {
                 };
             }
         };
-        if changed {
-            let mut slot = mutex(&self.permit);
-            *slot = if self.running.load(Ordering::SeqCst) {
-                permit
-            } else {
-                None
-            };
-        }
         self.relay().rules.store(Arc::new(rules));
         self.relay().cfg.store(Arc::new(next));
         if let Some(s) = mutex(&self.current).as_ref() {
@@ -582,21 +569,38 @@ impl Inner {
         Ok(())
     }
 
-    fn restore_blocks(&self, old: &Config) -> Result<()> {
-        let result = if old.settings.kill_switch {
-            self.wfp
-                .install_blocks(&BlockSpec::from_settings(&old.settings))
-        } else {
-            self.wfp.remove_all()
-        };
-        match result {
-            Ok(()) => {
-                self.blocks_installed
-                    .store(old.settings.kill_switch, Ordering::SeqCst);
-                Ok(())
-            }
-            Err(e) => Err(format!("kill-switch rollback failed: {e}").into()),
+    fn publish_routing(&self) -> Result<()> {
+        let mut slot = mutex(&self.permit);
+        if slot.terminated {
+            return Err("relay ended during startup".into());
         }
+        if self.blocks_installed.load(Ordering::SeqCst) && slot.is_none() {
+            slot.guard = Some(self.wfp.open_permit()?);
+        }
+        self.running.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+
+    fn apply_blocks(&self, next: &Config) -> Result<()> {
+        if next.settings.kill_switch {
+            self.wfp
+                .install_blocks(&BlockSpec::from_settings(&next.settings))?;
+            self.blocks_installed.store(true, Ordering::SeqCst);
+            let mut slot = mutex(&self.permit);
+            if !slot.terminated && self.running.load(Ordering::SeqCst) && slot.is_none() {
+                slot.guard = Some(self.wfp.open_permit()?);
+            }
+        } else {
+            mutex(&self.permit).take();
+            self.wfp.remove_all()?;
+            self.blocks_installed.store(false, Ordering::SeqCst);
+        }
+        Ok(())
+    }
+
+    fn restore_blocks(&self, old: &Config) -> Result<()> {
+        self.apply_blocks(old)
+            .map_err(|e| format!("kill-switch rollback failed: {e}").into())
     }
 
     /// Config change requests: mutate, then refresh the proxy exclusions.
@@ -1067,6 +1071,97 @@ mod app_rule_tests {
     use q2route_core::config::{Action, AppRule, Protocol};
     use q2route_core::decide::{decide, Decision, FlowInfo, Route};
     use q2route_core::process_tree::ProcInfo;
+
+    #[tokio::test]
+    async fn terminated_relay_cannot_publish_startup_permit() {
+        let dir = tempfile::tempdir().unwrap();
+        let fake = Arc::new(FakeWfp::default());
+        let engine = Engine::with_wfp(dir.path().join("config.toml"), fake.clone()).unwrap();
+        engine
+            .handle(Request::SetKillSwitch {
+                enabled: true,
+                allow_lan: true,
+                apps: vec![],
+            })
+            .await;
+        drop(RoutingExit(Arc::downgrade(&engine.inner)));
+        assert!(engine.inner.publish_routing().is_err());
+        assert_eq!(fake.active_permits(), 0);
+        assert!(!engine.is_running());
+    }
+
+    #[test]
+    fn relay_exit_revokes_new_permit_while_save_is_pending() {
+        let runtime = tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .max_blocking_threads(1)
+            .enable_all()
+            .build()
+            .unwrap();
+        runtime.block_on(async {
+            let dir = tempfile::tempdir().unwrap();
+            let fake = Arc::new(FakeWfp::default());
+            let engine =
+                Arc::new(Engine::with_wfp(dir.path().join("config.toml"), fake.clone()).unwrap());
+            engine.start().await.unwrap();
+            let (release, held) = std::sync::mpsc::channel();
+            let (ready, wait) = tokio::sync::oneshot::channel();
+            let blocker = tokio::task::spawn_blocking(move || {
+                ready.send(()).unwrap();
+                held.recv().unwrap();
+            });
+            wait.await.unwrap();
+            let cloned = engine.clone();
+            let mutation = tokio::spawn(async move {
+                cloned
+                    .handle(Request::SetKillSwitch {
+                        enabled: true,
+                        allow_lan: true,
+                        apps: vec![],
+                    })
+                    .await
+            });
+            tokio::time::timeout(Duration::from_secs(2), async {
+                while fake.active_permits() == 0 {
+                    tokio::task::yield_now().await;
+                }
+            })
+            .await
+            .unwrap();
+            assert!(!mutation.is_finished());
+            drop(RoutingExit(Arc::downgrade(&engine.inner)));
+            let remaining = fake.active_permits();
+            release.send(()).unwrap();
+            blocker.await.unwrap();
+            assert_eq!(mutation.await.unwrap(), Response::Ok);
+            assert_eq!(
+                remaining, 0,
+                "pending save cannot hide a live bypass from supervision"
+            );
+            assert_eq!(fake.active_permits(), 0);
+        });
+    }
+
+    #[tokio::test]
+    async fn start_reconciles_changed_disk_kill_switch_policy() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        let fake = Arc::new(FakeWfp::default());
+        let engine = Engine::with_wfp(path.clone(), fake.clone()).unwrap();
+        let mut cfg = Config::load(&path).unwrap();
+        cfg.settings.kill_switch = true;
+        cfg.save(&path).unwrap();
+        engine.start().await.unwrap();
+        assert!(fake.installed().is_some());
+        assert_eq!(fake.active_permits(), 1);
+        engine.stop().await.unwrap();
+        cfg = Config::load(&path).unwrap();
+        cfg.settings.kill_switch = false;
+        cfg.save(&path).unwrap();
+        engine.start().await.unwrap();
+        assert!(fake.installed().is_none());
+        assert_eq!(fake.active_permits(), 0);
+    }
 
     #[tokio::test]
     async fn routing_exit_revokes_guard_and_reports_persistent_blocks() {

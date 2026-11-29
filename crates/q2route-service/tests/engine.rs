@@ -100,6 +100,69 @@ async fn kill_switch_failures_and_guard_lifetime_are_safe() {
     assert!(restarted.snapshot().kill_switch_active);
 }
 
+#[tokio::test]
+async fn policy_mutations_revoke_references_and_restore_running_permits() {
+    use q2route_service::kill_switch::{BlockSpec, FakeWfp, Permit, Wfp};
+    use std::sync::Arc;
+    struct Strict(FakeWfp);
+    impl Wfp for Strict {
+        fn install_blocks(&self, spec: &BlockSpec) -> q2route_service::engine::Result<()> {
+            self.0.install_blocks(spec)
+        }
+        fn remove_all(&self) -> q2route_service::engine::Result<()> {
+            if self.0.active_permits() != 0 {
+                return Err("objects in use".into());
+            }
+            self.0.remove_all()
+        }
+        fn open_permit(&self) -> q2route_service::engine::Result<Box<dyn Permit>> {
+            if self.0.active_permits() != 0 {
+                return Err("dynamic GUID already exists".into());
+            }
+            self.0.open_permit()
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let backend = Arc::new(Strict(FakeWfp::default()));
+    let engine = Engine::with_wfp(path.clone(), backend.clone()).unwrap();
+    let set = |enabled, allow_lan| Request::SetKillSwitch {
+        enabled,
+        allow_lan,
+        apps: vec![],
+    };
+    assert_eq!(engine.handle(set(true, true)).await, Response::Ok);
+    engine.start().await.unwrap();
+    assert_eq!(backend.0.active_permits(), 1);
+    assert_eq!(engine.handle(set(true, false)).await, Response::Ok);
+    assert_eq!(backend.0.active_permits(), 1);
+    backend.0.fail_next("replace denied");
+    assert!(matches!(
+        engine.handle(set(true, true)).await,
+        Response::Error(_)
+    ));
+    assert_eq!(backend.0.active_permits(), 1);
+    assert!(!engine.snapshot().config.settings.kill_switch_allow_lan);
+    backend.0.fail_next("remove denied");
+    assert!(matches!(
+        engine.handle(set(false, false)).await,
+        Response::Error(_)
+    ));
+    assert_eq!(backend.0.active_permits(), 1);
+    std::fs::remove_file(&path).unwrap();
+    std::fs::create_dir(&path).unwrap();
+    assert!(matches!(
+        engine.handle(set(false, false)).await,
+        Response::Error(_)
+    ));
+    assert_eq!(backend.0.active_permits(), 1);
+    assert!(backend.0.installed().is_some());
+    std::fs::remove_dir(&path).unwrap();
+    assert_eq!(engine.handle(set(false, false)).await, Response::Ok);
+    assert_eq!(backend.0.active_permits(), 0);
+    assert!(engine.is_running());
+}
+
 fn temp_config(test: &str) -> PathBuf {
     let dir = std::env::temp_dir().join(format!("q2route-engine-{}-{test}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
