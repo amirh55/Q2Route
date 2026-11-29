@@ -75,7 +75,7 @@ pub struct KillSwitchView {
 }
 
 impl KillSwitchView {
-    fn show(&mut self, ui: &mut egui::Ui, client: &Client, req: &mut Requests) {
+    pub fn show(&mut self, ui: &mut egui::Ui, client: &Client, req: &mut Requests) {
         ui.add_space(16.0);
         ui.heading("Kill switch");
         ui.label("Blocks the internet whenever Q2Route is not routing (stopped, crashed or starting up), so nothing goes out with your real IP.");
@@ -194,9 +194,10 @@ pub struct LeakState {
     verdict: Option<Verdict>,
 }
 
-/// Geo data and backup state kept by the app.
+/// Settings-page state kept by the app, including geo data, backup and kill switch.
 #[derive(Default)]
-pub struct BackupState {
+pub struct SettingsState {
+    kill_switch: KillSwitchView,
     geo: Option<GeoStatus>,
     geo_rx: Option<oneshot::Receiver<Response>>,
     /// The pending request is an `UpdateGeo` (not a plain status read).
@@ -286,9 +287,8 @@ pub fn show(
     req: &mut Requests,
     client: &Client,
     leak: &mut LeakState,
-    backup: &mut BackupState,
+    backup: &mut SettingsState,
     updater: &mut Updater,
-    kill_switch: &mut KillSwitchView,
 ) {
     ui.heading("Settings");
     ui.add_space(8.0);
@@ -312,7 +312,8 @@ pub fn show(
         }
     }
     appearance_section(ui, s, req);
-    kill_switch.show(ui, client, req);
+    backup.kill_switch.show(ui, client, req);
+
     geo_section(ui, client, req, backup);
     backup_section(ui, client, backup);
     updates_section(ui, s, req, updater);
@@ -347,7 +348,7 @@ fn appearance_section(ui: &mut egui::Ui, s: &mut UiSettings, req: &mut Requests)
     }
 }
 
-fn geo_section(ui: &mut egui::Ui, client: &Client, req: &mut Requests, b: &mut BackupState) {
+fn geo_section(ui: &mut egui::Ui, client: &Client, req: &mut Requests, b: &mut SettingsState) {
     // The page was just opened (it is drawn every frame while it is open).
     let fresh = b
         .last_shown
@@ -408,7 +409,7 @@ fn geo_section(ui: &mut egui::Ui, client: &Client, req: &mut Requests, b: &mut B
     }
 }
 
-fn backup_section(ui: &mut egui::Ui, client: &Client, b: &mut BackupState) {
+fn backup_section(ui: &mut egui::Ui, client: &Client, b: &mut SettingsState) {
     if let Some(rx) = b.import_rx.as_mut() {
         let done = match rx.try_recv() {
             Ok(Response::Error(e)) => {

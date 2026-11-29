@@ -244,8 +244,8 @@ pub struct App {
     connections: ConnectionsView,
     log: LogView,
     leak: settings_view::LeakState,
-    backup: settings_view::BackupState,
-    kill_switch: settings_view::KillSwitchView,
+    backup: settings_view::SettingsState,
+
     updater: Updater,
     tray: Option<Tray>,
     /// Set by the tray's Exit: the next close request is not turned into hide.
@@ -286,8 +286,8 @@ impl App {
             connections: ConnectionsView::default(),
             log: LogView::default(),
             leak: settings_view::LeakState::default(),
-            backup: settings_view::BackupState::default(),
-            kill_switch: settings_view::KillSwitchView::default(),
+            backup: settings_view::SettingsState::default(),
+
             updater: Updater::new(Instant::now()),
             hide_on_start: hidden && tray.is_some(),
             dpi_hooked: false,
@@ -370,7 +370,7 @@ impl eframe::App for App {
                     self.exiting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                TrayAction::Send(r) => self.requests.send(&self.client, r),
+                TrayAction::Send(r) => self.requests.send(&self.client, *r),
             }
         }
         let close = ctx.input(|i| i.viewport().close_requested());
@@ -483,16 +483,17 @@ impl eframe::App for App {
                         self.usage
                             .show(ui, snap.as_ref(), &self.client, &mut self.requests)
                     }
-                    Page::Settings => settings_view::show(
-                        ui,
-                        &mut self.settings,
-                        &mut self.requests,
-                        &self.client,
-                        &mut self.leak,
-                        &mut self.backup,
-                        &mut self.updater,
-                        &mut self.kill_switch,
-                    ),
+                    Page::Settings => {
+                        settings_view::show(
+                            ui,
+                            &mut self.settings,
+                            &mut self.requests,
+                            &self.client,
+                            &mut self.leak,
+                            &mut self.backup,
+                            &mut self.updater,
+                        );
+                    }
                     _ => placeholder::show(ui, self.page.label()),
                 });
         });
