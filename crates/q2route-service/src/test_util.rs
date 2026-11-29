@@ -46,6 +46,10 @@ pub fn profile(kind: ProxyKind, port: u16) -> ProxyProfile {
         port,
         username: None,
         password: None,
+        password_enc: None,
+        has_password: false,
+        password_unreadable: false,
+        clear_password: false,
     }
 }
 
