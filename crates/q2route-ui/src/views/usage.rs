@@ -146,7 +146,10 @@ impl Default for UsageView {
 
 impl UsageView {
     pub fn preview(report: UsageReport) -> Self {
-        Self { report: Some(report), ..Self::default() }
+        Self {
+            report: Some(report),
+            ..Self::default()
+        }
     }
 
     /// Collects a finished `GetUsage` and sends the next when due.
@@ -199,7 +202,9 @@ impl UsageView {
             self.confirm_reset = false;
             return;
         }
-        if !client.is_preview() { self.poll(client, req); }
+        if !client.is_preview() {
+            self.poll(client, req);
+        }
         if self.report.is_none() {
             ui.add_space(theme::SM);
             ui.spinner();

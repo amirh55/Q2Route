@@ -209,7 +209,9 @@ impl LogView {
             self.pending = None;
             return;
         }
-        if !client.is_preview() { self.poll(client); }
+        if !client.is_preview() {
+            self.poll(client);
+        }
         ui.ctx().request_repaint_after(POLL);
         let off = self.offset_min();
         widgets::card(ui, |ui| {

@@ -89,8 +89,12 @@ impl KillSwitchView {
         }
         let ready = client.connected() && req.kill_switch_ready();
         let preview_draft = if client.is_preview() {
-            client.latest().map(|s| KillSwitchDraft::from_config(&s.config))
-        } else { None };
+            client
+                .latest()
+                .map(|s| KillSwitchDraft::from_config(&s.config))
+        } else {
+            None
+        };
         let Some(mut draft) = preview_draft.or_else(|| req.kill_switch().cloned()) else {
             ui.weak("Waiting for service state…");
             return;

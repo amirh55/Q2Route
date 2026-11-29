@@ -1,6 +1,6 @@
 //! Tray icon renderer: size, colours and scaling.
 
-use q2route_ui::tray_icon_render::{SIZE, TrafficHistory, render_icon};
+use q2route_ui::tray_icon_render::{render_icon, TrafficHistory, SIZE};
 
 const UP: [u8; 3] = [0x8A, 0xB8, 0xFF];
 const DOWN: [u8; 3] = [0x71, 0xD9, 0xAD];

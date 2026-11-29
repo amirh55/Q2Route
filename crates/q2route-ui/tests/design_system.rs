@@ -33,8 +33,8 @@ fn theme_and_widgets_render_without_platform_access() {
     for selected in [Theme::Dark, Theme::Light, Theme::System] {
         let ctx = egui::Context::default();
         theme::apply(&ctx, selected);
-        let output = ctx.run_ui(egui::RawInput::default(), |ui| {
-            egui::CentralPanel::default().show_inside(ui, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 widgets::header(ui, "Heading", "Description");
                 widgets::card(ui, |ui| {
                     widgets::section(ui, "Section");
@@ -63,6 +63,7 @@ fn theme_and_widgets_render_without_platform_access() {
                 });
             });
         });
+        output.textures_delta.clear();
         assert!(!output.shapes.is_empty());
     }
 }

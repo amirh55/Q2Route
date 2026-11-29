@@ -8,7 +8,7 @@ use tokio::sync::oneshot;
 
 use crate::client::Client;
 use crate::settings::UiSettings;
-use crate::theme::{self, ButtonKind, widgets};
+use crate::theme::{self, widgets, ButtonKind};
 use crate::tray::{Tray, TrayAction};
 use crate::update::Updater;
 use crate::views::{

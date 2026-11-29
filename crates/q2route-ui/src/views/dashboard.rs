@@ -7,7 +7,7 @@ use q2route_core::ipc::{Request, StateSnapshot};
 use crate::app::Requests;
 use crate::client::Client;
 use crate::format_speed;
-use crate::theme::{self, ButtonKind, widgets};
+use crate::theme::{self, widgets, ButtonKind};
 
 /// Normalized chart geometry, independent of the painter and safe for idle traffic.
 pub fn sparkline_points(samples: &[u64], width: f32, height: f32) -> Vec<[f32; 2]> {
