@@ -193,27 +193,31 @@ impl Default for Preview {
 }
 impl Preview {
     pub fn show(&mut self, ui: &mut egui::Ui, page: Page) {
-        let snap = self.client.latest();
+        self.show_state(ui, page, 0);
+    }
+
+    pub fn show_state(&mut self, ui: &mut egui::Ui, page: Page, state: u8) {
+        if state == 1 {
+            self.connections.preview_expand_first();
+        }
+        let mut snap = self.client.latest();
+        if state == 2 {
+            if let Some(s) = &mut snap {
+                s.running = false;
+                s.kill_switch_active = true;
+                s.config.settings.kill_switch = true;
+            }
+        }
         // Disabled UI prevents settings persistence, file pickers, leak/update
         // actions, and all other click-driven external effects, even if clicked.
         ui.visuals_mut().disabled_alpha = 1.0;
         ui.disable();
-        egui::Panel::left("preview-nav")
-            .exact_size(if ui.available_width() < 640.0 {
-                96.0
-            } else {
-                176.0
-            })
-            .resizable(false)
-            .show(ui, |ui| {
-                ui.heading("Q2Route");
-                ui.weak("OFFLINE PREVIEW");
-                ui.add_space(24.0);
-                for p in Page::ALL {
-                    let _ = ui.selectable_label(p == page, p.label());
-                }
-            });
+        let mut current = page;
+        crate::app::navigation(ui, &mut current);
         egui::CentralPanel::default_margins().show(ui, |ui| {
+            if state == 2 {
+                crate::app::kill_switch_banner(ui, true, true, &self.client, &mut self.requests);
+            }
             if page == Page::Connections {
                 self.connections
                     .show(ui, snap.as_ref(), &self.client, &mut self.requests);
@@ -224,6 +228,7 @@ impl Preview {
                 return;
             }
             egui::ScrollArea::vertical()
+                .vertical_scroll_offset(if state == 3 { 500.0 } else { 0.0 })
                 .auto_shrink(false)
                 .show(ui, |ui| match page {
                     Page::Dashboard => {

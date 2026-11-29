@@ -11,6 +11,7 @@ use std::time::{Duration, Instant};
 struct Shot {
     page: Page,
     dark: bool,
+    state: u8,
     size: [u32; 2],
     name: String,
 }
@@ -52,10 +53,13 @@ impl eframe::App for Capture {
         let s = &self.shots[self.index];
         if self.frames == 0 {
             q2route_ui::theme::apply(ctx, s.dark);
+            // Viewport commands use the current egui scale; the zoom update
+            // becomes effective on the following frame.
+            let native_scale = ctx.pixels_per_point();
             ctx.set_pixels_per_point(1.0);
             ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(egui::vec2(
-                s.size[0] as f32,
-                s.size[1] as f32,
+                s.size[0] as f32 / native_scale,
+                s.size[1] as f32 / native_scale,
             )));
             self.preview = Preview::default();
         }
@@ -66,7 +70,11 @@ impl eframe::App for Capture {
         if self.index == self.shots.len() {
             return;
         }
-        self.preview.show(ui, self.shots[self.index].page);
+        self.preview.show_state(
+            ui,
+            self.shots[self.index].page,
+            self.shots[self.index].state,
+        );
         if self.frames >= 6 && self.pending.is_none() {
             let path = self.output.join(&self.shots[self.index].name);
             let expected = self.shots[self.index].size.map(|v| v as usize);
@@ -98,6 +106,7 @@ fn main() -> eframe::Result {
             shots.push(Shot {
                 page,
                 dark,
+                state: 0,
                 size: [1200, 800],
                 name: format!(
                     "{theme}-{:02}-{}.png",
@@ -113,10 +122,24 @@ fn main() -> eframe::Result {
             shots.push(Shot {
                 page,
                 dark,
+                state: 0,
                 size: [520, 360],
                 name: format!("{theme}-{label}-520x360.png"),
             });
         }
+    }
+    for (state, page, name) in [
+        (1, Page::Connections, "dark-connections-expanded.png"),
+        (2, Page::Dashboard, "dark-kill-switch-active.png"),
+        (3, Page::Settings, "dark-settings-bottom.png"),
+    ] {
+        shots.push(Shot {
+            page,
+            dark: true,
+            state,
+            size: [1200, 800],
+            name: name.into(),
+        });
     }
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()

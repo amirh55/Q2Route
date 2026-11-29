@@ -264,10 +264,14 @@ fn header(ui: &mut egui::Ui, s: &StateSnapshot, client: &Client, req: &mut Reque
             }
         } else {
             ui.label(
-                RichText::new("Stopped: all traffic direct")
-                    .strong()
-                    .size(16.0)
-                    .color(theme::palette(ui).muted),
+                RichText::new(if s.kill_switch_active {
+                    "Stopped: internet blocked by kill switch"
+                } else {
+                    "Stopped: all traffic direct"
+                })
+                .strong()
+                .size(16.0)
+                .color(theme::palette(ui).muted),
             );
             if widgets::button(ui, "Start", ButtonKind::Primary).clicked() {
                 req.send(client, Request::Start);

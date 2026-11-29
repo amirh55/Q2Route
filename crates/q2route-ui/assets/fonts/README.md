@@ -1,4 +1,8 @@
-# M17 font assets: download blocked in subagent
+# M17 embedded fonts
+
+Current implementation embeds Inter-subset.ttf and JetBrainsMono.ttf from vendor/fonts with their SIL OFL licenses; default egui fonts remain fallbacks. Icons are vector drawings, not font glyphs. Unused Phosphor is not shipped, as allowed by round-4 review.
+
+## Historical implementation note (superseded)
 
 The external download command was BLOCKED: no approval channel available. It did not run. No font binaries or license files have been fabricated or substituted. Production currently uses the existing egui fonts; named icons are explicit vector drawings (not missing-glyph substitutions).
 

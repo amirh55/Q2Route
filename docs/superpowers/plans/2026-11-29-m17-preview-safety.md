@@ -32,11 +32,8 @@ It constructs `preview::Preview`, never `app::App` or the production main.
 
 ## Execution state
 
-The delegated agent could read/write files, but terminal execution returned:
-`BLOCKED: no approval channel is available to ask the user — the gateway turn
-that delivers approval prompts has ended, so this command did not run and no
-prompt can be answered from this context. Do NOT retry or rephrase; run it from
-an interactive turn instead.` No Cargo execution or screenshot capture occurred
-in the delegated context. The parent interactive agent must run formatting,
-compile/test verification and the example after the concurrent theme module is
-registered. Do not claim PNGs exist until those files are read back and decoded.
+The parent ran `cargo run --offline -p q2route-ui --example preview` after rebasing onto main 0.5.1. Two initial runs exposed a screenshot DPI-size mismatch. The preview-only fix uses the current egui pixels-per-point for viewport sizing before the pending zoom change takes effect; dpi_guard was not changed. The third run returned exit 0 and logged all 22 saved PNGs followed by `M17 preview complete: 22 PNGs`. Each callback checked exact dimensions (1200x800 or 520x360) before saving. No production App was launched.
+
+A subsequent Python/Pillow command intended to independently decode/count all PNGs and make a contact sheet was not executed: its approval timed out and the terminal prohibited retrying/rephrasing. Independent read-back/count and visual review therefore remain unverified. No contact sheet is claimed.
+
+Verification before the final preview sizing edit: fmt exit 0, workspace Clippy -D warnings exit 0, workspace tests exit 0 with 591 passed / 0 failed / 3 ignored. Final preview edit still needs formatting, final-HEAD checks and commit. Execution paused at the approval blocker; no retry attempted.
