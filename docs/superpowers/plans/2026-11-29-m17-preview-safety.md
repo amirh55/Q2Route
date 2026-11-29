@@ -30,7 +30,11 @@ It constructs `preview::Preview`, never `app::App` or the production main.
   at 520x360 per theme: 22 PNG files total.
 - All synthetic connection/proxy/DNS addresses use documentation 203.0.113.x.
 
-## Execution state
+## Final round-4 execution state
+
+Parent ran the isolated preview successfully after integrating production navigation, embedded OFL fonts, expanded children, coherent stopped kill-switch state and Settings bottom scroll. It saved 25 PNGs: original 22 plus dark-connections-expanded.png, dark-kill-switch-active.png and dark-settings-bottom.png. Pillow independently decoded and checked all 25 dimensions. Contact-sheet review covered every page; individual special-state review caught and corrected blank/badly scrolled Settings and contradictory stopped text. Backup and Updates are now visible in the bottom capture. Final workspace verification after code commit f20b221: fmt exit 0, Clippy all-targets -D warnings exit 0, tests 600 passed / 0 failed / 3 ignored (not run). Production app/service never launched.
+
+## Historical execution state (superseded)
 
 The parent ran `cargo run --offline -p q2route-ui --example preview` after rebasing onto main 0.5.1. Two initial runs exposed a screenshot DPI-size mismatch. The preview-only fix uses the current egui pixels-per-point for viewport sizing before the pending zoom change takes effect; dpi_guard was not changed. The third run returned exit 0 and logged all 22 saved PNGs followed by `M17 preview complete: 22 PNGs`. Each callback checked exact dimensions (1200x800 or 520x360) before saving. No production App was launched.
 
