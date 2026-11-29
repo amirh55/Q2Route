@@ -248,9 +248,16 @@ async fn malformed_http_status_never_echoes_peer_secrets() {
         let (mut s, _) = l.accept().await.unwrap();
         let mut buf = [0u8; 512];
         let _ = s.read(&mut buf).await.unwrap();
-        s.write_all(b"hunter2-fake-reflected-secret\r\n\r\n").await.unwrap();
+        s.write_all(b"hunter2-fake-reflected-secret\r\n\r\n")
+            .await
+            .unwrap();
     });
-    let r = connect_via(&profile(ProxyKind::Http, port, None), &Target::Ip("203.0.113.1:443".parse().unwrap()), T).await;
+    let r = connect_via(
+        &profile(ProxyKind::Http, port, None),
+        &Target::Ip("203.0.113.1:443".parse().unwrap()),
+        T,
+    )
+    .await;
     let error = r.unwrap_err().to_string();
     assert!(!error.contains("hunter2"));
     srv.await.unwrap();
