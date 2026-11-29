@@ -260,6 +260,19 @@ taskkill /F /IM q2route-service.exe
 Get-NetFirewallRule -DisplayName "Q2Route relay"
 ```
 
+## M17: new look
+
+Visual checks use isolated preview fixtures only; production app/service never launched during implementation. Record real-app acceptance later only with explicit authorization.
+
+| # | Step | Expected | Result |
+|---|---|---|---|
+| V1 | Inspect every page Dark and Light screenshot. | Consistent typography, borders, semantic route colors, no missing icons, clipping or overlap. | |
+| V2 | Inspect Dashboard and Connections at 520x360. | Slim navigation, stacked/wrapped content; table viewport scrolls without broken grouping. | |
+| V3 | Verify Appearance Dark / Light / Follow Windows through isolated render tests. | Correct visual tokens; text contrast at least 4.5:1; session controls preserved. | |
+| V4 | Review Connections By app / All connections. | Expand state, filters, context menus and virtualization remain intact; route colors consistent. | |
+| V5 | Review dialogs, confirmations and all three global banner kinds. | Severity styles and actions readable; exact safety/update/backup text preserved. | |
+| V6 | Review Settings sections, Log level chips, Data usage and tray palette tests. | Monospace technical values, consistent spacing; unchanged settings and request payloads. | |
+
 ## M16: kill switch
 
 Persistent policy blocks only outbound TCP/UDP connects; ICMP and inbound accepts are NOT blocked. Boot policy is narrower in exceptions but blocks outbound all protocols. The Q2Route WFP provider is associated with the AutoStart Q2Route service; manual startup is no longer a supported boot-protection configuration.

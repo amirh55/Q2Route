@@ -165,6 +165,13 @@ impl Default for LogView {
 }
 
 impl LogView {
+    pub fn preview(entries: Vec<LogEntry>) -> Self {
+        let mut view = Self::default();
+        view.buf.merge(entries);
+        view.offset = Some((0, Instant::now()));
+        view
+    }
+
     fn poll(&mut self, client: &Client) {
         if let Some(rx) = self.pending.as_mut() {
             match rx.try_recv() {
@@ -202,7 +209,7 @@ impl LogView {
             self.pending = None;
             return;
         }
-        self.poll(client);
+        if !client.is_preview() { self.poll(client); }
         ui.ctx().request_repaint_after(POLL);
         let off = self.offset_min();
         widgets::card(ui, |ui| {

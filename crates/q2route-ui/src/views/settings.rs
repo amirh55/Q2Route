@@ -88,7 +88,10 @@ impl KillSwitchView {
             }
         }
         let ready = client.connected() && req.kill_switch_ready();
-        let Some(mut draft) = req.kill_switch().cloned() else {
+        let preview_draft = if client.is_preview() {
+            client.latest().map(|s| KillSwitchDraft::from_config(&s.config))
+        } else { None };
+        let Some(mut draft) = preview_draft.or_else(|| req.kill_switch().cloned()) else {
             ui.weak("Waiting for service state…");
             return;
         };
@@ -364,7 +367,7 @@ fn geo_section(ui: &mut egui::Ui, client: &Client, req: &mut Requests, b: &mut S
         .last_shown
         .is_none_or(|t| t.elapsed() > Duration::from_secs(2));
     b.last_shown = Some(Instant::now());
-    if fresh && b.geo_rx.is_none() && client.connected() {
+    if fresh && b.geo_rx.is_none() && client.connected() && !client.is_preview() {
         b.geo_rx = Some(client.send(Request::GetGeoStatus));
         b.geo_updating = false;
         b.geo_msg = None;
@@ -606,14 +609,15 @@ mod tests {
     #[test]
     fn level_colors() {
         let ctx = egui::Context::default();
-        let _ = ctx.run(egui::RawInput::default(), |ctx| {
-            egui::CentralPanel::default().show(ctx, |ui| {
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
                 let palette = theme::palette(ui);
                 assert_eq!(level_color(palette, Level::NoLeak), palette.direct);
                 assert_eq!(level_color(palette, Level::Leak), palette.block);
                 assert_eq!(level_color(palette, Level::CantTell), palette.muted);
             });
         });
+        output.textures_delta.clear();
     }
 
     fn with_password() -> Config {
