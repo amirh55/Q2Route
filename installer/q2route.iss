@@ -99,9 +99,14 @@ var
   Tmp: String;
 begin
   Result := '';
-  if ProcessRunning('Proxifier.exe') then begin
-    Result := 'Proxifier is running. Exit it fully (tray icon too), then run Setup again.';
-    Exit;
+  { Only a warning: silent in-app updates must never be blocked by it. }
+  if not WizardSilent and ProcessRunning('Proxifier.exe') then begin
+    if MsgBox('Proxifier is running. Q2Route and Proxifier both redirect traffic, ' +
+      'so don''t route with both at the same time.' + #13#10#13#10 +
+      'Continue installing?', mbConfirmation, MB_YESNO) = IDNO then begin
+      Result := 'Setup was cancelled. Exit Proxifier, then run Setup again.';
+      Exit;
+    end;
   end;
   { Close the UI. CloseApplications usually did it already; this is the fallback. }
   Exec(ExpandConstant('{sys}\taskkill.exe'), '/IM q2route.exe /F', '', SW_HIDE,
