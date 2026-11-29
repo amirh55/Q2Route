@@ -8,6 +8,7 @@ use tokio::sync::oneshot;
 
 use crate::client::Client;
 use crate::settings::UiSettings;
+use crate::theme::{self, ButtonKind, widgets};
 use crate::tray::{Tray, TrayAction};
 use crate::update::Updater;
 use crate::views::{
@@ -268,7 +269,7 @@ impl App {
         hidden: bool,
     ) -> App {
         let ctx = &cc.egui_ctx;
-        ctx.set_theme(settings.theme.preference());
+        theme::apply(ctx, settings.theme);
         let mut requests = Requests::default();
         let tray = Tray::new(ctx)
             .map_err(|e| requests.last_error = Some(format!("Tray icon: {e}")))
@@ -310,15 +311,54 @@ impl App {
     }
 
     fn nav(&mut self, ui: &mut egui::Ui) {
-        ui.add_space(8.0);
-        ui.heading("Q2Route");
-        ui.add_space(8.0);
+        let palette = theme::palette(ui);
+        ui.add_space(theme::MD);
+        ui.label(
+            egui::RichText::new("Q2Route")
+                .size(22.0)
+                .strong()
+                .color(palette.text),
+        );
+        ui.add_space(theme::XL);
         for page in Page::ALL {
-            let label = egui::RichText::new(page.label()).size(14.0);
+            if matches!(page, Page::Proxies | Page::Log) {
+                ui.add_space(theme::MD);
+            }
+            let selected = self.page == page;
+            let label = egui::RichText::new(page.label())
+                .size(14.0)
+                .color(if selected {
+                    palette.accent
+                } else {
+                    palette.secondary
+                });
             let r = ui.add_sized(
-                [ui.available_width(), 28.0],
-                egui::Button::selectable(self.page == page, label),
+                [ui.available_width(), 36.0],
+                egui::Button::new(label)
+                    .fill(if selected {
+                        palette.raised
+                    } else {
+                        palette.surface
+                    })
+                    .stroke(egui::Stroke::new(
+                        1.0,
+                        if selected {
+                            palette.border
+                        } else {
+                            palette.surface
+                        },
+                    )),
             );
+            if selected {
+                ui.painter().rect_filled(
+                    egui::Rect::from_min_size(
+                        r.rect.left_top() + egui::vec2(0.0, 8.0),
+                        egui::vec2(3.0, 20.0),
+                    ),
+                    1,
+                    palette.accent,
+                );
+            }
             if r.clicked() {
                 self.page = page;
             }
@@ -382,6 +422,7 @@ impl eframe::App for App {
     }
 
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+        ui.ctx().set_theme(self.settings.theme.preference());
         let snap = self.client.latest();
         let connected = self.client.connected();
         if let Some(snap) = snap.as_ref().filter(|_| connected) {
@@ -396,16 +437,23 @@ impl eframe::App for App {
             self.requests.observed_kill_switch = None;
         }
         // Slimmer nav on narrow windows to leave room for the page.
-        let narrow = ui.available_width() < 640.0;
+        let narrow = theme::compact_navigation(ui.available_width());
         egui::Panel::left("nav")
             .resizable(false)
-            .exact_size(if narrow { 120.0 } else { 170.0 })
-            .show(ui, |ui| self.nav(ui));
+            .frame(
+                egui::Frame::new()
+                    .fill(theme::palette(ui).surface)
+                    .inner_margin(12),
+            )
+            .exact_size(if narrow { 120.0 } else { 184.0 })
+            .show(ui, |ui| {
+                egui::ScrollArea::vertical().show(ui, |ui| self.nav(ui));
+            });
         if let Some(err) = self.requests.last_error.clone() {
             egui::Panel::bottom("status").show(ui, |ui| {
                 ui.horizontal(|ui| {
                     ui.colored_label(ui.visuals().error_fg_color, format!("Error: {err}"));
-                    if ui.small_button("Dismiss").clicked() {
+                    if widgets::button(ui, "Dismiss", ButtonKind::Secondary).clicked() {
                         self.requests.last_error = None;
                     }
                 });
@@ -415,10 +463,12 @@ impl eframe::App for App {
             self.updater.banner(ui);
             if snap.as_ref().is_some_and(|s| s.kill_switch_active) {
                 egui::Frame::new()
-                    .fill(egui::Color32::from_rgb(150, 25, 25))
-                    .inner_margin(10.0)
+                    .fill(theme::palette(ui).raised)
+                    .stroke(egui::Stroke::new(1.0, theme::palette(ui).error))
+                    .corner_radius(10)
+                    .inner_margin(12.0)
                     .show(ui, |ui| {
-                        ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
+                        ui.visuals_mut().override_text_color = Some(theme::palette(ui).text);
                         ui.label(
                             "Kill switch is blocking the internet because routing is stopped.",
                         );

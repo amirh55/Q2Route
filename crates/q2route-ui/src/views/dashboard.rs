@@ -7,11 +7,84 @@ use q2route_core::ipc::{Request, StateSnapshot};
 use crate::app::Requests;
 use crate::client::Client;
 use crate::format_speed;
+use crate::theme::{self, ButtonKind, widgets};
+
+/// Normalized chart geometry, independent of the painter and safe for idle traffic.
+pub fn sparkline_points(samples: &[u64], width: f32, height: f32) -> Vec<[f32; 2]> {
+    let width = width.max(0.0);
+    let height = height.max(0.0);
+    let scale = samples.iter().copied().max().unwrap_or(0).max(10_000) as f64;
+    samples
+        .iter()
+        .enumerate()
+        .map(|(i, &value)| {
+            let x = if samples.len() == 1 {
+                width
+            } else {
+                i as f32 * width / (samples.len() - 1) as f32
+            };
+            [x, height * (1.0 - (value as f64 / scale) as f32)]
+        })
+        .collect()
+}
+
+fn traffic_chart(ui: &mut egui::Ui, up: u64, down: u64) {
+    // UI-local memory: no polling, network calls or invented historical samples.
+    let id = ui.scope_id().with("traffic_history");
+    let now = ui.input(|i| i.time);
+    let (mut last, mut samples) = ui.ctx().data_mut(|data| {
+        data.get_temp::<(f64, Vec<(u64, u64)>)>(id)
+            .unwrap_or((-1.0, vec![]))
+    });
+    if now - last >= 0.25 || samples.is_empty() {
+        last = now;
+        samples.push((up, down));
+        if samples.len() > 48 {
+            samples.remove(0);
+        }
+        ui.ctx()
+            .data_mut(|data| data.insert_temp(id, (last, samples.clone())));
+    }
+    let p = theme::palette(ui);
+    let (rect, _) =
+        ui.allocate_exact_size(egui::vec2(ui.available_width(), 48.0), egui::Sense::hover());
+    ui.painter().line_segment(
+        [rect.left_bottom(), rect.right_bottom()],
+        egui::Stroke::new(1.0, p.border),
+    );
+    // Use the same scale for both series to retain their relative magnitudes.
+    let scale = samples
+        .iter()
+        .map(|&(u, d)| u.max(d))
+        .max()
+        .unwrap_or(0)
+        .max(10_000);
+    for (upload, color) in [(true, p.proxy), (false, p.direct)] {
+        let values: Vec<u64> = samples
+            .iter()
+            .map(|&(u, d)| if upload { u } else { d })
+            .collect();
+        let mut points = sparkline_points(&values, rect.width(), rect.height());
+        let local_scale = values.iter().copied().max().unwrap_or(0).max(10_000);
+        for point in &mut points {
+            point[1] = rect.height()
+                - (rect.height() - point[1]) * (local_scale as f64 / scale as f64) as f32;
+        }
+        let points: Vec<_> = points
+            .into_iter()
+            .map(|[x, y]| rect.min + egui::vec2(x, y))
+            .collect();
+        if points.len() > 1 {
+            ui.painter()
+                .add(egui::Shape::line(points, egui::Stroke::new(1.5, color)));
+        }
+    }
+}
 
 pub const DIRECT: Color32 = Color32::from_rgb(0x2e, 0x8b, 0x57);
 pub const PROXY: Color32 = Color32::from_rgb(0x2d, 0x5b, 0xd7);
 pub const BLOCK: Color32 = Color32::from_rgb(0xb7, 0x3a, 0x3a);
-const CARD: Color32 = Color32::from_rgb(0x26, 0x27, 0x2d);
+
 /// Narrowest a group card is allowed to get before a column is dropped.
 const MIN_CARD_WIDTH: f32 = 220.0;
 const CARD_SPACING: f32 = 10.0;
@@ -88,13 +161,14 @@ pub fn summary(g: &Group) -> String {
 
 pub fn banner(ui: &mut egui::Ui, fill: Color32, add: impl FnOnce(&mut egui::Ui)) {
     egui::Frame::new()
-        .fill(fill)
-        .corner_radius(6)
-        .inner_margin(10)
+        .fill(theme::palette(ui).raised)
+        .stroke(egui::Stroke::new(1.0, fill))
+        .corner_radius(10)
+        .inner_margin(12)
         .show(ui, |ui| {
             ui.set_width(ui.available_width());
             ui.horizontal_wrapped(|ui| {
-                ui.visuals_mut().override_text_color = Some(Color32::WHITE);
+                ui.visuals_mut().override_text_color = Some(theme::palette(ui).text);
                 add(ui);
             });
         });
@@ -103,7 +177,7 @@ pub fn banner(ui: &mut egui::Ui, fill: Color32, add: impl FnOnce(&mut egui::Ui))
 
 /// Grey banner shown on every page while the pipe is not connected.
 pub fn service_banner(ui: &mut egui::Ui) {
-    banner(ui, Color32::from_gray(0x55), |ui| {
+    banner(ui, theme::palette(ui).warning, |ui| {
         ui.spacing_mut().item_spacing.x = 0.0;
         ui.label("Service not running. Run ");
         ui.label(RichText::new("q2route-service install").code());
@@ -140,15 +214,20 @@ pub fn show(ui: &mut egui::Ui, snap: Option<&StateSnapshot>, client: &Client, re
     };
     if s.running {
         for name in down_proxies(s) {
-            banner(ui, BLOCK, |ui| {
+            banner(ui, theme::palette(ui).block, |ui| {
                 ui.label(format!(
                     "Proxy '{name}' is not reachable. Traffic for proxied groups is blocked."
                 ));
             });
         }
     }
-    header(ui, s, client, req);
-    ui.add_space(10.0);
+    widgets::header(ui, "Dashboard", "");
+    widgets::card(ui, |ui| {
+        header(ui, s, client, req);
+        ui.add_space(theme::SM);
+        traffic_chart(ui, s.total_up_bps, s.total_down_bps);
+    });
+    ui.add_space(theme::MD);
     // Cards fill the width in equal columns; one column when the window is narrow.
     let (cols, width) = card_columns(ui.available_width(), MIN_CARD_WIDTH, CARD_SPACING);
     ui.spacing_mut().item_spacing = egui::vec2(CARD_SPACING, CARD_SPACING);
@@ -166,11 +245,11 @@ fn header(ui: &mut egui::Ui, s: &StateSnapshot, client: &Client, req: &mut Reque
     ui.horizontal_wrapped(|ui| {
         if s.running {
             // Painted dot: "●" is missing from egui's default font.
-            let green = Color32::from_rgb(0x66, 0xbb, 0x6a);
+            let green = theme::palette(ui).direct;
             let (dot, _) = ui.allocate_exact_size(egui::vec2(12.0, 16.0), egui::Sense::hover());
             ui.painter().circle_filled(dot.center(), 5.0, green);
             ui.label(RichText::new("Running").strong().size(16.0).color(green));
-            if ui.button("Stop").clicked() {
+            if widgets::button(ui, "Stop", ButtonKind::Danger).clicked() {
                 req.send(client, Request::Stop);
             }
         } else {
@@ -178,9 +257,9 @@ fn header(ui: &mut egui::Ui, s: &StateSnapshot, client: &Client, req: &mut Reque
                 RichText::new("Stopped: all traffic direct")
                     .strong()
                     .size(16.0)
-                    .color(Color32::GRAY),
+                    .color(theme::palette(ui).muted),
             );
-            if ui.button("Start").clicked() {
+            if widgets::button(ui, "Start", ButtonKind::Primary).clicked() {
                 req.send(client, Request::Start);
             }
         }
@@ -215,8 +294,9 @@ fn card(
     req: &mut Requests,
 ) {
     egui::Frame::new()
-        .fill(CARD)
-        .corner_radius(8)
+        .fill(theme::palette(ui).surface)
+        .stroke(egui::Stroke::new(1.0, theme::palette(ui).border))
+        .corner_radius(10)
         .inner_margin(12)
         .show(ui, |ui| {
             ui.set_width((width - 24.0).max(0.0));
@@ -280,25 +360,34 @@ pub fn action_switch(
     // Segments shrink (down to 48 px) so the three always fit a narrow card.
     let avail = ui.available_width();
     let seg_w = ((avail - 2.0 * ui.spacing().item_spacing.x) / 3.0).clamp(48.0, 70.0);
+    let palette = theme::palette(ui);
     ui.horizontal(|ui| {
         let seg = |ui: &mut egui::Ui, on: bool, text: &str, color: Color32| {
-            let b = egui::Button::new(RichText::new(text).color(Color32::WHITE))
-                .fill(if on { color } else { Color32::from_gray(0x3a) })
-                .min_size(egui::vec2(seg_w, 24.0));
+            let b = egui::Button::new(RichText::new(text).color(if on {
+                color
+            } else {
+                palette.secondary
+            }))
+            .fill(if on { palette.raised } else { palette.surface })
+            .stroke(egui::Stroke::new(
+                1.0,
+                if on { color } else { palette.border },
+            ))
+            .min_size(egui::vec2(seg_w, 28.0));
             ui.add(b).clicked() && !on
         };
-        if seg(ui, g.action == Action::Direct, "Direct", DIRECT) {
+        if seg(ui, g.action == Action::Direct, "Direct", palette.direct) {
             set(Action::Direct);
         }
         let is_proxy = matches!(g.action, Action::Proxy(_));
         ui.add_enabled_ui(is_proxy || fallback.is_some(), |ui| {
-            if seg(ui, is_proxy, "Proxy", PROXY) {
+            if seg(ui, is_proxy, "Proxy", palette.proxy) {
                 if let Some(id) = fallback.clone() {
                     set(Action::Proxy(id));
                 }
             }
         });
-        if seg(ui, g.action == Action::Block, "Block", BLOCK) {
+        if seg(ui, g.action == Action::Block, "Block", palette.block) {
             set(Action::Block);
         }
     });
@@ -321,6 +410,17 @@ pub fn action_switch(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sparkline_handles_empty_idle_and_extreme_samples() {
+        assert!(sparkline_points(&[], 100.0, 30.0).is_empty());
+        assert_eq!(sparkline_points(&[0], 100.0, 30.0), vec![[100.0, 30.0]]);
+        let points = sparkline_points(&[0, u64::MAX], 100.0, 30.0);
+        assert_eq!(points, vec![[0.0, 30.0], [100.0, 0.0]]);
+        for p in sparkline_points(&[1, 2, 3], -1.0, -2.0) {
+            assert_eq!(p, [0.0, 0.0]);
+        }
+    }
 
     #[test]
     fn seed_summaries() {

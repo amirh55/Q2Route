@@ -1,9 +1,9 @@
 //! Tray icon renderer: size, colours and scaling.
 
-use q2route_ui::tray_icon_render::{render_icon, TrafficHistory, SIZE};
+use q2route_ui::tray_icon_render::{SIZE, TrafficHistory, render_icon};
 
-const UP: [u8; 3] = [0x4F, 0xC3, 0xF7];
-const DOWN: [u8; 3] = [0x66, 0xBB, 0x6A];
+const UP: [u8; 3] = [0x8A, 0xB8, 0xFF];
+const DOWN: [u8; 3] = [0x71, 0xD9, 0xAD];
 
 fn count(px: &[u8], rgb: [u8; 3]) -> usize {
     px.as_chunks::<4>()
@@ -49,7 +49,7 @@ fn stopped_is_grey() {
     let px = render_icon(&h, false);
     assert_eq!(count(&px, DOWN), 0);
     assert_eq!(count(&px, UP), 0);
-    assert!(count(&px, [0x77, 0x77, 0x77]) > 0);
+    assert!(count(&px, [0xA4, 0xB4, 0xC8]) > 0);
 }
 
 #[test]

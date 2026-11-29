@@ -8,11 +8,16 @@ const SAMPLES: usize = 8;
 /// Bars never scale below 10 KB/s, so idle noise stays small.
 const MIN_SCALE: u64 = 10_000;
 
-const BG: [u8; 3] = [0x1E, 0x1F, 0x24];
-const UP: [u8; 3] = [0x4F, 0xC3, 0xF7];
-const DOWN: [u8; 3] = [0x66, 0xBB, 0x6A];
-const GREY: [u8; 3] = [0x77, 0x77, 0x77];
-const PAUSE: [u8; 3] = [0xDD, 0xDD, 0xDD];
+// Keep the icon legible on either taskbar: a fixed dark tile uses the same
+// semantic upload/proxy and download/direct colors as the dark native theme.
+const fn rgb(c: eframe::egui::Color32) -> [u8; 3] {
+    [c.r(), c.g(), c.b()]
+}
+const BG: [u8; 3] = rgb(crate::theme::Palette::DARK.background);
+const UP: [u8; 3] = rgb(crate::theme::Palette::DARK.proxy);
+const DOWN: [u8; 3] = rgb(crate::theme::Palette::DARK.direct);
+const GREY: [u8; 3] = rgb(crate::theme::Palette::DARK.muted);
+const PAUSE: [u8; 3] = rgb(crate::theme::Palette::DARK.text);
 const RADIUS: usize = 6;
 /// Bars sit on y = BASE and grow up to BAR_MAX pixels.
 const BASE: usize = 28;
