@@ -349,10 +349,34 @@ mod native {
         }
     }
 
+    /// Every layer `add_rule` can place a filter in. An enumeration template
+    /// must name a layer: a zero layerKey fails with FWP_E_LAYER_NOT_FOUND.
+    const FILTER_LAYERS: [GUID; 4] = [
+        FWPM_LAYER_ALE_AUTH_CONNECT_V4,
+        FWPM_LAYER_ALE_AUTH_CONNECT_V6,
+        FWPM_LAYER_OUTBOUND_TRANSPORT_V4,
+        FWPM_LAYER_OUTBOUND_TRANSPORT_V6,
+    ];
+
     fn delete_filters(session: &Session) -> Result<()> {
+        // Snapshot first: do not mutate while advancing an enumeration.
+        let mut keys = Vec::new();
+        for layer in FILTER_LAYERS {
+            collect_filter_keys(session, layer, &mut keys)?;
+        }
+        for key in keys {
+            unsafe {
+                check(FwpmFilterDeleteByKey0(session.0, &key))?;
+            }
+        }
+        Ok(())
+    }
+
+    fn collect_filter_keys(session: &Session, layer: GUID, keys: &mut Vec<GUID>) -> Result<()> {
         let mut provider = PROVIDER_KEY;
         let template = FWPM_FILTER_ENUM_TEMPLATE0 {
             providerKey: &mut provider,
+            layerKey: layer,
             enumType: FWP_FILTER_ENUM_FULLY_CONTAINED,
             flags: FWP_FILTER_ENUM_FLAG_INCLUDE_BOOTTIME | FWP_FILTER_ENUM_FLAG_INCLUDE_DISABLED,
             actionMask: u32::MAX,
@@ -367,8 +391,6 @@ mod native {
             ))?;
         }
         let enumeration = Enumeration(session, handle);
-        // Snapshot first: do not mutate while advancing an enumeration.
-        let mut keys = Vec::new();
         loop {
             let mut entries = Allocation::<*mut FWPM_FILTER0>(std::ptr::null_mut());
             let mut count = 0;
@@ -393,12 +415,6 @@ mod native {
             }
             if count < 256 {
                 break;
-            }
-        }
-        drop(enumeration);
-        for key in keys {
-            unsafe {
-                check(FwpmFilterDeleteByKey0(session.0, &key))?;
             }
         }
         Ok(())

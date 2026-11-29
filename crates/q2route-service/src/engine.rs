@@ -286,13 +286,13 @@ impl Inner {
         let old = self.relay().cfg.load_full();
         let rules = self.geo.compile(&cfg)?;
         if let Err(e) = self.apply_blocks(&cfg) {
-            self.restore_blocks(&old)?;
+            self.restore_blocks(&old, &e)?;
             return Err(e);
         }
         mutex(&self.permit).terminated = false;
         if self.fake_routing {
             if let Err(e) = self.publish_routing() {
-                self.restore_blocks(&old)?;
+                self.restore_blocks(&old, &e)?;
                 return Err(e);
             }
             self.relay().rules.store(Arc::new(rules));
@@ -545,7 +545,7 @@ impl Inner {
             || old.settings.kill_switch_apps != next.settings.kill_switch_apps;
         if changed {
             if let Err(e) = self.apply_blocks(&next) {
-                self.restore_blocks(&old)?;
+                self.restore_blocks(&old, &e)?;
                 return Err(e);
             }
         }
@@ -555,7 +555,7 @@ impl Inner {
             Ok(Ok(next)) => next,
             error => {
                 if changed {
-                    self.restore_blocks(&old)?;
+                    self.restore_blocks(&old, &"saving the configuration failed")?;
                 }
                 return match error {
                     Ok(Err(e)) => Err(e.into()),
@@ -602,9 +602,10 @@ impl Inner {
         Ok(())
     }
 
-    fn restore_blocks(&self, old: &Config) -> Result<()> {
+    /// Rolls back to `old` after `cause`; a failed rollback reports both.
+    fn restore_blocks(&self, old: &Config, cause: &dyn std::fmt::Display) -> Result<()> {
         self.apply_blocks(old)
-            .map_err(|e| format!("kill-switch rollback failed: {e}").into())
+            .map_err(|e| format!("{cause}; kill-switch rollback also failed: {e}").into())
     }
 
     /// Config change requests: mutate, then refresh the proxy exclusions.
