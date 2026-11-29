@@ -132,89 +132,91 @@ impl AppRulesView {
                 }
             }
             let mut remove = None;
-            ui.vertical(|ui| {
-                ui.horizontal_wrapped(|ui| {
-                    ui.strong("On");
-                    ui.strong("App");
-                    ui.strong("Route");
-                });
-                for (i, rule) in rules.iter_mut().enumerate() {
-                    widgets::card(ui, |ui| {
-                        let deleted = proxy_deleted(&snap.config, &rule.action);
-                        ui.scope(|ui| {
-                            if deleted {
-                                ui.visuals_mut().override_text_color =
-                                    Some(theme::palette(ui).error);
-                            }
-                            changed |= ui.checkbox(&mut rule.enabled, "").changed();
-                        });
-                        let name = if rule.app.ends_with(['\\', '/']) {
-                            rule.app.clone()
-                        } else {
-                            rule.app
-                                .rsplit(['\\', '/'])
-                                .next()
-                                .unwrap_or(&rule.app)
-                                .to_string()
-                        };
-                        ui.scope(|ui| {
-                            if deleted {
-                                ui.visuals_mut().override_text_color =
-                                    Some(theme::palette(ui).error);
-                            }
-                            ui.label(name).on_hover_text(&rule.app);
-                        });
-                        let label = match &rule.action {
-                            Action::Direct => "Direct".to_string(),
-                            Action::Block => "Block".to_string(),
-                            Action::Proxy(id) => snap
-                                .config
-                                .proxies
-                                .iter()
-                                .find(|p| &p.id == id)
-                                .map_or("proxy deleted".into(), |p| p.name.clone()),
-                        };
-                        ui.scope(|ui| {
-                            if deleted {
-                                ui.visuals_mut().override_text_color =
-                                    Some(theme::palette(ui).error);
-                            }
-                            let route = match &rule.action {
-                                Action::Direct => q2route_core::decide::Route::Direct,
-                                Action::Block => q2route_core::decide::Route::Block,
-                                Action::Proxy(id) => q2route_core::decide::Route::Proxy(id.clone()),
+            widgets::card(ui, |ui| {
+                egui::Grid::new("app_rules_grid")
+                    .num_columns(4)
+                    .spacing([theme::MD, theme::SM])
+                    .show(ui, |ui| {
+                        ui.strong("On");
+                        ui.strong("App");
+                        ui.strong("Route");
+                        ui.label("");
+                        ui.end_row();
+                        for (i, rule) in rules.iter_mut().enumerate() {
+                            let deleted = proxy_deleted(&snap.config, &rule.action);
+                            ui.scope(|ui| {
+                                if deleted {
+                                    ui.visuals_mut().override_text_color =
+                                        Some(theme::palette(ui).error);
+                                }
+                                changed |= ui.checkbox(&mut rule.enabled, "").changed();
+                            });
+                            let name = if rule.app.ends_with(['\\', '/']) {
+                                rule.app.clone()
+                            } else {
+                                rule.app
+                                    .rsplit(['\\', '/'])
+                                    .next()
+                                    .unwrap_or(&rule.app)
+                                    .to_string()
                             };
-                            widgets::route_badge(ui, &route, &label);
-                            egui::ComboBox::from_id_salt(("app_route", i))
-                                .selected_text(label)
-                                .show_ui(ui, |ui| {
-                                    changed |= ui
-                                        .selectable_value(
-                                            &mut rule.action,
-                                            Action::Direct,
-                                            "Direct",
-                                        )
-                                        .changed();
-                                    for p in &snap.config.proxies {
+                            ui.scope(|ui| {
+                                if deleted {
+                                    ui.visuals_mut().override_text_color =
+                                        Some(theme::palette(ui).error);
+                                }
+                                ui.label(name).on_hover_text(&rule.app);
+                            });
+                            let label = match &rule.action {
+                                Action::Direct => "Direct".to_string(),
+                                Action::Block => "Block".to_string(),
+                                Action::Proxy(id) => snap
+                                    .config
+                                    .proxies
+                                    .iter()
+                                    .find(|p| &p.id == id)
+                                    .map_or("proxy deleted".into(), |p| p.name.clone()),
+                            };
+                            ui.scope(|ui| {
+                                if deleted {
+                                    ui.visuals_mut().override_text_color =
+                                        Some(theme::palette(ui).error);
+                                }
+
+                                egui::ComboBox::from_id_salt(("app_route", i))
+                                    .selected_text(label)
+                                    .show_ui(ui, |ui| {
                                         changed |= ui
                                             .selectable_value(
                                                 &mut rule.action,
-                                                Action::Proxy(p.id.clone()),
-                                                &p.name,
+                                                Action::Direct,
+                                                "Direct",
                                             )
                                             .changed();
-                                    }
-                                    changed |= ui
-                                        .selectable_value(&mut rule.action, Action::Block, "Block")
-                                        .changed();
-                                });
-                        });
-                        if widgets::button(ui, "Remove", ButtonKind::Danger).clicked() {
-                            remove = Some(i);
+                                        for p in &snap.config.proxies {
+                                            changed |= ui
+                                                .selectable_value(
+                                                    &mut rule.action,
+                                                    Action::Proxy(p.id.clone()),
+                                                    &p.name,
+                                                )
+                                                .changed();
+                                        }
+                                        changed |= ui
+                                            .selectable_value(
+                                                &mut rule.action,
+                                                Action::Block,
+                                                "Block",
+                                            )
+                                            .changed();
+                                    });
+                            });
+                            if widgets::button(ui, "Remove", ButtonKind::Danger).clicked() {
+                                remove = Some(i);
+                            }
+                            ui.end_row();
                         }
                     });
-                    ui.add_space(theme::SM);
-                }
             });
             if let Some(i) = remove {
                 rules.remove(i);
@@ -244,6 +246,36 @@ mod tests {
             action,
             enabled: true,
         }
+    }
+
+    #[test]
+    fn app_rules_render_as_compact_aligned_rows() {
+        let ctx = egui::Context::default();
+        let snap = crate::preview::snapshot();
+        let (client, _) = Client::preview(snap.clone(), |_| q2route_core::ipc::Response::Ok);
+        let mut view = AppRulesView::default();
+        let mut req = Requests::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                view.show(ui, Some(&snap), &client, &mut req);
+            });
+        });
+        output.textures_delta.clear();
+        let position = |name: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == name => Some(text.pos),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text: {name}"))
+        };
+        let first = position("browser.exe");
+        let second = position("sync.exe");
+        assert!((first.x - position("App").x).abs() < 1.0);
+        assert!((first.x - second.x).abs() < 1.0);
+        assert!(second.y > first.y && second.y - first.y < 40.0);
     }
 
     #[test]

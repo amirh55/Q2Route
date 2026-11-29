@@ -80,6 +80,35 @@ pub fn status(ui: &mut Ui, text: &str, color: Color32) -> Response {
     })
     .inner
 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn route_badge_never_wraps_in_a_narrow_cell() {
+        let ctx = egui::Context::default();
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.style_mut().wrap_mode = Some(egui::TextWrapMode::Wrap);
+                ui.allocate_ui_with_layout(
+                    egui::vec2(10.0, 100.0),
+                    egui::Layout::top_down(egui::Align::Min),
+                    |ui| {
+                        let response = route_badge(
+                            ui,
+                            &q2route_core::decide::Route::Direct,
+                            "V2Ray shared route",
+                        );
+                        assert!(response.rect.width() > 20.0);
+                        assert!(response.rect.height() < 25.0);
+                    },
+                );
+            });
+        });
+        output.textures_delta.clear();
+    }
+}
+
 pub fn route_badge(ui: &mut Ui, route: &q2route_core::decide::Route, text: &str) -> Response {
     let color = theme::route_color(theme::palette(ui), route);
     egui::Frame::new()
@@ -87,7 +116,10 @@ pub fn route_badge(ui: &mut Ui, route: &q2route_core::decide::Route, text: &str)
         .corner_radius(theme::CONTROL_RADIUS)
         .inner_margin(egui::Margin::symmetric(6, 1))
         .show(ui, |ui| {
-            ui.label(RichText::new(text).size(12.0).color(color))
+            ui.add(
+                egui::Label::new(RichText::new(text).size(12.0).color(color))
+                    .wrap_mode(egui::TextWrapMode::Extend),
+            )
         })
         .inner
 }

@@ -291,7 +291,7 @@ impl GroupsView {
         let groups = &s.config.groups;
         for (i, g) in groups.iter().enumerate() {
             let (up, down) = can_move(groups, i);
-            ui.horizontal_wrapped(|ui| {
+            ui.horizontal(|ui| {
                 if ui.add_enabled(up, egui::Button::new("^")).clicked() {
                     let group_id = g.id.clone();
                     req.send(
@@ -323,18 +323,17 @@ impl GroupsView {
                     req.send(client, Request::SetGroupEnabled { group_id, enabled });
                 }
                 let on = Some(&g.id) == self.selected.as_ref();
-                // Leave room for the badge; long names are ellipsised.
-                let name_w = (ui.available_width() - 56.0).max(60.0);
-                let r = ui
-                    .scope(|ui| {
-                        ui.set_max_width(name_w);
-                        ui.add(egui::Button::selectable(on, &g.name).truncate())
-                    })
-                    .inner;
-                if r.on_hover_text(&g.name).clicked() {
-                    self.selected = Some(g.id.clone());
-                }
-                action_badge(ui, s, &g.action);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    action_badge(ui, s, &g.action);
+                    let name_w = ui.available_width().max(0.0);
+                    let r = ui.add_sized(
+                        [name_w, ui.spacing().interact_size.y],
+                        egui::Button::selectable(on, &g.name).truncate(),
+                    );
+                    if r.on_hover_text(&g.name).clicked() {
+                        self.selected = Some(g.id.clone());
+                    }
+                });
             });
         }
         ui.add_space(theme::SM);
@@ -367,8 +366,10 @@ impl GroupsView {
             action_switch(ui, s, g, client, req);
             return;
         }
-        ui.horizontal_wrapped(|ui| {
-            ui.add(egui::TextEdit::singleline(&mut self.rename).desired_width(theme::XL * 7.5));
+        ui.vertical(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.rename).desired_width(ui.available_width()),
+            );
             let name = self.rename.trim().to_string();
             let changed = !name.is_empty() && name != g.name;
             if ui

@@ -333,7 +333,7 @@ fn parent_row(
         Some(route) => route_label(route),
     };
     let cells = [
-        format!("{} {}", if expanded { "▾" } else { "▸" }, g.exe),
+        g.exe.clone(),
         g.key.pid.to_string(),
         format!("{} active / {} total", g.active, g.total),
         String::new(),
@@ -352,6 +352,30 @@ fn parent_row(
                     egui::vec2(width, ROW_HEIGHT),
                     egui::Layout::left_to_right(egui::Align::Center),
                     |ui| {
+                        ui.set_min_width(width);
+                        if i == 0 {
+                            let (rect, _) = ui
+                                .allocate_exact_size(egui::vec2(10.0, 10.0), egui::Sense::hover());
+                            let c = rect.center();
+                            let points = if expanded {
+                                vec![
+                                    c + egui::vec2(-4.0, -2.0),
+                                    c + egui::vec2(4.0, -2.0),
+                                    c + egui::vec2(0.0, 3.0),
+                                ]
+                            } else {
+                                vec![
+                                    c + egui::vec2(-2.0, -4.0),
+                                    c + egui::vec2(3.0, 0.0),
+                                    c + egui::vec2(-2.0, 4.0),
+                                ]
+                            };
+                            ui.painter().add(egui::Shape::convex_polygon(
+                                points,
+                                theme::palette(ui).secondary,
+                                egui::Stroke::NONE,
+                            ));
+                        }
                         if i == 4 {
                             if let Some(route) = &g.route {
                                 widgets::route_badge(ui, route, &text);
@@ -458,6 +482,7 @@ fn row(
                 egui::vec2(w, ROW_HEIGHT),
                 egui::Layout::left_to_right(egui::Align::Center),
                 |ui| {
+                    ui.set_min_width(w);
                     if i == 4 {
                         widgets::route_badge(ui, &c.route, &text);
                     } else {
@@ -465,7 +490,9 @@ fn row(
                             ui.add_space(theme::LG);
                         }
                         let mut t = RichText::new(text);
-                        if ended || indent {
+                        if ended {
+                            t = t.color(theme::palette(ui).muted);
+                        } else if indent {
                             t = t.color(theme::palette(ui).secondary);
                         }
                         if matches!(i, 1 | 7..=9) {
@@ -595,6 +622,82 @@ fn menu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn ended_connection_text_is_weaker_than_active_children() {
+        for selected in [crate::settings::Theme::Dark, crate::settings::Theme::Light] {
+            let ctx = egui::Context::default();
+            theme::apply(&ctx, selected);
+            let (client, _) = Client::preview(crate::preview::snapshot(), |_| Response::Ok);
+            let mut req = Requests::default();
+            let mut active = conn("active.exe", None, "127.0.0.1:443", None, false);
+            let mut ended = active.clone();
+            ended.exe = "ended.exe".into();
+            ended.id = 2;
+            ended.ended_ms = Some(10);
+            active.id = 1;
+            let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+                egui::CentralPanel::default().show(ui, |ui| {
+                    row(ui, &active, None, 100, &client, &mut req, true);
+                    row(ui, &ended, None, 100, &client, &mut req, true);
+                });
+            });
+            output.textures_delta.clear();
+            let color = |name: &str| {
+                output
+                    .shapes
+                    .iter()
+                    .find_map(|shape| match &shape.shape {
+                        egui::Shape::Text(text) if text.galley.job.text == name => {
+                            Some(text.galley.job.sections[0].format.color)
+                        }
+                        _ => None,
+                    })
+                    .unwrap()
+            };
+            let palette = match selected {
+                crate::settings::Theme::Dark => theme::Palette::DARK,
+                _ => theme::Palette::LIGHT,
+            };
+            assert!(
+                theme::contrast_ratio(color("ended.exe"), palette.background)
+                    < theme::contrast_ratio(color("active.exe"), palette.background)
+            );
+        }
+    }
+
+    #[test]
+    fn connection_cells_keep_header_column_offsets() {
+        let ctx = egui::Context::default();
+        let snap = crate::preview::snapshot();
+        let (client, _) = Client::preview(snap, |_| Response::Ok);
+        let mut req = Requests::default();
+        let c = conn("a.exe", Some("example.test"), "127.0.0.1:443", None, false);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            egui::CentralPanel::default().show(ui, |ui| {
+                ui.spacing_mut().item_spacing.x = theme::SM;
+                row(ui, &c, None, 100, &client, &mut req, false);
+            });
+        });
+        output.textures_delta.clear();
+        let text_x = |needle: &str| {
+            output
+                .shapes
+                .iter()
+                .find_map(|shape| match &shape.shape {
+                    egui::Shape::Text(text) if text.galley.job.text == needle => Some(text.pos.x),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("missing text: {needle}"))
+        };
+        let app_x = text_x("a.exe");
+        assert!((text_x("1") - app_x - COLS[0] - theme::SM).abs() < 1.0);
+        assert!(
+            (text_x("example.test 127.0.0.1:443") - app_x - COLS[0] - COLS[1] - 2.0 * theme::SM)
+                .abs()
+                < 1.0
+        );
+    }
 
     #[test]
     fn grouped_view_is_default_and_session_mode_is_retained() {
