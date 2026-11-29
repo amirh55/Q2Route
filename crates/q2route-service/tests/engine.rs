@@ -8,6 +8,72 @@ use q2route_core::ipc::{Request, Response};
 use q2route_service::engine::Engine;
 use q2route_service::ipc_server::Control;
 
+#[test]
+fn snapshot_reports_backend_skipped_allowed_apps() {
+    use q2route_service::kill_switch::{BlockSpec, FakeWfp, Permit, Wfp};
+    use std::sync::Arc;
+    struct Skipped(FakeWfp);
+    impl Wfp for Skipped {
+        fn install_blocks(&self, spec: &BlockSpec) -> q2route_service::engine::Result<()> {
+            self.0.install_blocks(spec)
+        }
+        fn remove_all(&self) -> q2route_service::engine::Result<()> {
+            self.0.remove_all()
+        }
+        fn open_permit(&self) -> q2route_service::engine::Result<Box<dyn Permit>> {
+            self.0.open_permit()
+        }
+        fn skipped_apps(&self) -> Vec<String> {
+            vec![r"C:\Missing\proxy.exe".into()]
+        }
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let engine = Engine::with_wfp(
+        dir.path().join("config.toml"),
+        Arc::new(Skipped(FakeWfp::default())),
+    )
+    .unwrap();
+    assert_eq!(
+        engine.snapshot().kill_switch_skipped_apps,
+        vec![r"C:\Missing\proxy.exe"]
+    );
+}
+
+#[tokio::test]
+async fn startup_install_failure_does_not_prevent_service() {
+    use q2route_service::kill_switch::FakeWfp;
+    use std::sync::Arc;
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut cfg = Config::seed();
+    cfg.settings.kill_switch = true;
+    cfg.save(&path).unwrap();
+    let fake = Arc::new(FakeWfp::default());
+    fake.fail_next("startup replacement denied; existing blocks may remain");
+    let engine = Engine::with_wfp(path.clone(), fake.clone())
+        .expect("IPC recovery must remain available after startup installation fails");
+    assert!(engine.snapshot().kill_switch_active);
+    assert_eq!(engine.handle(Request::Start).await, Response::Ok);
+    assert_eq!(fake.active_permits(), 1);
+    assert!(!engine.snapshot().kill_switch_active);
+    assert_eq!(engine.handle(Request::Stop).await, Response::Ok);
+    assert!(engine.snapshot().kill_switch_active);
+    assert_eq!(
+        engine
+            .handle(Request::SetKillSwitch {
+                enabled: false,
+                allow_lan: true,
+                apps: vec![],
+            })
+            .await,
+        Response::Ok
+    );
+    assert!(!engine.snapshot().kill_switch_active);
+    assert!(!Config::load(&path).unwrap().settings.kill_switch);
+    assert_eq!(fake.active_permits(), 0);
+}
+
 #[tokio::test]
 async fn kill_switch_ipc_persists_and_reports_installed_blocks() {
     let path = temp_config("kill-switch");

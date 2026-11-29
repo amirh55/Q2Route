@@ -68,6 +68,10 @@ impl KillSwitchDraft {
     }
 }
 
+fn allowed_app_warning(path: &str) -> String {
+    format!("Allowed app not found: {path}")
+}
+
 #[derive(Default)]
 pub struct KillSwitchView {
     picking: Option<super::groups::ProcPicker>,
@@ -79,6 +83,11 @@ impl KillSwitchView {
         ui.add_space(16.0);
         ui.heading("Kill switch");
         ui.label("Blocks the internet whenever Q2Route is not routing (stopped, crashed or starting up), so nothing goes out with your real IP.");
+        if let Some(snapshot) = client.latest() {
+            for path in &snapshot.kill_switch_skipped_apps {
+                ui.colored_label(ui.visuals().warn_fg_color, allowed_app_warning(path));
+            }
+        }
         let ready = client.connected() && req.kill_switch_ready();
         let Some(mut draft) = req.kill_switch().cloned() else {
             ui.weak("Waiting for service state…");
@@ -149,6 +158,14 @@ impl KillSwitchView {
 #[cfg(test)]
 mod kill_switch_tests {
     use super::*;
+
+    #[test]
+    fn missing_allowed_app_warning_preserves_exact_path() {
+        assert_eq!(
+            allowed_app_warning(r"C:\Missing\proxy.exe"),
+            r"Allowed app not found: C:\Missing\proxy.exe"
+        );
+    }
 
     #[test]
     fn allowed_apps_require_exact_exe_and_reject_normalized_duplicates() {

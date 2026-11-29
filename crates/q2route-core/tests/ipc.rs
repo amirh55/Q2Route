@@ -43,6 +43,7 @@ async fn server_msgs_roundtrip() {
     let snap = StateSnapshot {
         running: true,
         kill_switch_active: true,
+        kill_switch_skipped_apps: vec![],
         config: Config::seed(),
         groups: HashMap::from([(
             "g".to_string(),
@@ -153,6 +154,8 @@ fn legacy_snapshot_defaults_kill_switch_inactive() {
     });
     let mut snapshot: StateSnapshot = serde_json::from_value(legacy).unwrap();
     assert!(!snapshot.kill_switch_active);
+    assert!(snapshot.kill_switch_skipped_apps.is_empty());
+    snapshot.kill_switch_skipped_apps = vec![r"C:\Missing\proxy.exe".into()];
     snapshot.kill_switch_active = true;
     let value = serde_json::to_value(&snapshot).unwrap();
     assert_eq!(value["kill_switch_active"], true);
@@ -282,6 +285,7 @@ fn snapshot_without_proxy_servers_decodes() {
     let snap = StateSnapshot {
         running: false,
         kill_switch_active: false,
+        kill_switch_skipped_apps: vec![],
         config: Config::seed(),
         groups: HashMap::new(),
         proxy_up: HashMap::new(),

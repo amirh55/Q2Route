@@ -14,6 +14,7 @@ fn snapshot() -> StateSnapshot {
     StateSnapshot {
         running: true,
         kill_switch_active: false,
+        kill_switch_skipped_apps: vec![],
         config: Config::seed(),
         groups: Default::default(),
         proxy_up: Default::default(),

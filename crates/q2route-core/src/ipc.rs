@@ -102,6 +102,9 @@ pub struct StateSnapshot {
     /// Kill-switch blocking is currently effective (not merely configured).
     #[serde(default)]
     pub kill_switch_active: bool,
+    /// Allowed executable paths the backend could not resolve.
+    #[serde(default)]
+    pub kill_switch_skipped_apps: Vec<String>,
     pub config: Config,
     pub groups: HashMap<GroupId, GroupStats>,
     pub proxy_up: HashMap<ProfileId, bool>,

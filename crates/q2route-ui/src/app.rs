@@ -510,6 +510,7 @@ mod app_rule_write_tests {
         StateSnapshot {
             running: false,
             kill_switch_active: false,
+            kill_switch_skipped_apps: vec![],
             config: Config {
                 app_rules: rules,
                 ..Config::seed()

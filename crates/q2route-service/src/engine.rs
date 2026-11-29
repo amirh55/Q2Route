@@ -168,7 +168,11 @@ impl Engine {
         let cfg = Config::load(&config_path)?;
         let installed = cfg.settings.kill_switch;
         if installed {
-            wfp.install_blocks(&BlockSpec::from_settings(&cfg.settings))?;
+            if let Err(error) = wfp.install_blocks(&BlockSpec::from_settings(&cfg.settings)) {
+                // Persistent blocks may already exist. Keep IPC and the dynamic
+                // routing permit available so the user can recover or disable.
+                tracing::error!(%error, "Kill-switch startup installation failed; keeping recovery available");
+            }
         }
         let dir = config_path.parent().map(PathBuf::from).unwrap_or_default();
         let data_usage = cfg.settings.data_usage;
@@ -695,6 +699,7 @@ impl Inner {
         StateSnapshot {
             kill_switch_active: self.blocks_installed.load(Ordering::SeqCst)
                 && !self.running.load(Ordering::SeqCst),
+            kill_switch_skipped_apps: self.wfp.skipped_apps(),
             running: self.running.load(Ordering::SeqCst),
             config: Config::clone(&self.relay().cfg.load()),
             groups,
