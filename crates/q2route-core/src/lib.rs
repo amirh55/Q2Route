@@ -4,6 +4,7 @@ pub mod config;
 pub mod decide;
 pub mod dns;
 pub mod domain_map;
+pub mod domain_test;
 pub mod geoip;
 pub mod geosite;
 pub mod ipc;
