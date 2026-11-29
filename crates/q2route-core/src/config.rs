@@ -482,7 +482,17 @@ impl Config {
     /// Explicit backup serialization, not a persistence API. Call `redacted`
     /// first unless the user explicitly requested passwords in their backup.
     pub fn to_string(&self) -> Result<String, ConfigError> {
-        Ok(toml::to_string_pretty(self)?)
+        let mut value = toml::Value::try_from(self)?;
+        if let Some(proxies) = value.get_mut("proxies").and_then(toml::Value::as_array_mut) {
+            for proxy in proxies {
+                if let Some(table) = proxy.as_table_mut() {
+                    table.remove("has_password");
+                    table.remove("password_unreadable");
+                    table.remove("clear_password");
+                }
+            }
+        }
+        Ok(toml::to_string_pretty(&value)?)
     }
 
     fn parse_migrated(s: &str) -> Result<(Config, bool), ConfigError> {
