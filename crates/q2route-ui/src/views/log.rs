@@ -4,15 +4,15 @@
 use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use q2route_core::ipc::{LogEntry, LogLevel, Request, Response};
 use tokio::sync::oneshot;
 
 use crate::client::Client;
+use crate::theme::{self, widgets, ButtonKind};
 
 const POLL: Duration = Duration::from_secs(1);
 const CAP: usize = 2000;
-const ROW_HEIGHT: f32 = 18.0;
 /// The local time offset is re-read at most this often.
 const TZ_REFRESH: Duration = Duration::from_secs(60);
 
@@ -205,12 +205,17 @@ impl LogView {
         self.poll(client);
         ui.ctx().request_repaint_after(POLL);
         let off = self.offset_min();
-        ui.horizontal_wrapped(|ui| {
-            for f in LevelFilter::ALL {
-                ui.selectable_value(&mut self.level, f, f.label());
-            }
-            ui.label("Search:");
-            ui.add(egui::TextEdit::singleline(&mut self.search).desired_width(160.0));
+        widgets::card(ui, |ui| {
+            ui.horizontal_wrapped(|ui| {
+                for f in LevelFilter::ALL {
+                    ui.selectable_value(&mut self.level, f, f.label());
+                }
+                ui.label("Search:");
+                ui.add(
+                    egui::TextEdit::singleline(&mut self.search)
+                        .desired_width(ui.available_width().min(theme::ROW_HEIGHT * 6.0)),
+                );
+            });
         });
         let mut rows = visible(&self.buf, self.level, &self.search);
         if self.paused {
@@ -219,11 +224,11 @@ impl LogView {
         let mut clear = false;
         ui.horizontal_wrapped(|ui| {
             let label = if self.paused { "Resume" } else { "Pause" };
-            if ui.button(label).clicked() {
+            if widgets::button(ui, label, ButtonKind::Secondary).clicked() {
                 self.paused = !self.paused;
                 self.frozen_seq = self.buf.last_seq;
             }
-            if ui.button("Copy").clicked() {
+            if widgets::button(ui, "Copy", ButtonKind::Secondary).clicked() {
                 let text: String = rows
                     .iter()
                     .map(|e| {
@@ -238,44 +243,56 @@ impl LogView {
                     .collect();
                 ui.ctx().copy_text(text);
             }
-            if ui.button("Clear").clicked() {
+            if widgets::button(ui, "Clear", ButtonKind::Danger).clicked() {
                 clear = true;
             }
-            if ui.button("Open log folder").clicked() {
+            if widgets::button(ui, "Open log folder", ButtonKind::Secondary).clicked() {
                 let _ = std::process::Command::new("explorer.exe")
                     .arg(log_dir())
                     .spawn();
             }
             ui.weak(format!("{} shown", rows.len()));
         });
-        ui.separator();
-        let warn = Color32::from_rgb(230, 190, 60);
-        egui::ScrollArea::vertical()
-            .id_salt("log_rows")
-            .auto_shrink(false)
-            .stick_to_bottom(!self.paused)
-            .show_rows(ui, ROW_HEIGHT, rows.len(), |ui, range| {
-                for e in &rows[range] {
-                    ui.horizontal(|ui| {
-                        ui.spacing_mut().item_spacing.x = 8.0;
-                        ui.label(RichText::new(hms(e.ms, off)).monospace());
-                        let lvl = RichText::new(format!("{:<5}", level_text(e.level))).monospace();
-                        match e.level {
-                            LogLevel::Error => {
-                                ui.label(lvl.color(ui.visuals().error_fg_color));
-                            }
-                            LogLevel::Warn => {
-                                ui.label(lvl.color(warn));
-                            }
-                            _ => {
-                                ui.label(lvl);
-                            }
-                        }
-                        ui.weak(short_target(&e.target));
-                        ui.add(egui::Label::new(e.msg.as_str()).truncate());
-                    });
-                }
-            });
+        let palette = theme::palette(ui);
+        widgets::card(ui, |ui| {
+            egui::ScrollArea::vertical()
+                .id_salt("log_rows")
+                .auto_shrink(false)
+                .stick_to_bottom(!self.paused)
+                .show_rows(ui, theme::ROW_HEIGHT, rows.len(), |ui, range| {
+                    for e in &rows[range] {
+                        ui.horizontal(|ui| {
+                            ui.set_height(theme::ROW_HEIGHT);
+                            ui.spacing_mut().item_spacing.x = theme::SM;
+                            ui.label(RichText::new(hms(e.ms, off)).monospace());
+                            let color = match e.level {
+                                LogLevel::Error => palette.error,
+                                LogLevel::Warn => palette.warning,
+                                _ => palette.secondary,
+                            };
+                            egui::Frame::new()
+                                .fill(palette.raised)
+                                .inner_margin(theme::XS)
+                                .show(ui, |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:<5}", level_text(e.level)))
+                                            .monospace()
+                                            .color(color),
+                                    );
+                                });
+                            ui.label(
+                                RichText::new(short_target(&e.target))
+                                    .monospace()
+                                    .color(palette.muted),
+                            );
+                            ui.add(
+                                egui::Label::new(RichText::new(e.msg.as_str()).monospace())
+                                    .truncate(),
+                            );
+                        });
+                    }
+                });
+        });
         if clear {
             self.buf.clear();
         }

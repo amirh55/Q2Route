@@ -10,6 +10,7 @@ use tokio::sync::oneshot;
 
 use crate::app::Requests;
 use crate::client::Client;
+use crate::theme::{self, widgets, ButtonKind};
 
 /// Shown under the switch.
 pub const EXPLANATION: &str = "Counts traffic sent through a proxy (what uses your VPN data). \
@@ -183,31 +184,30 @@ impl UsageView {
         req: &mut Requests,
     ) {
         let Some(s) = snap else { return };
-        ui.heading("Data usage");
-        ui.add_space(6.0);
+        widgets::header(ui, "Data usage", "");
+        ui.add_space(theme::SM);
         let mut on = s.config.settings.data_usage;
-        if ui.checkbox(&mut on, "Count data usage").changed() {
+        if widgets::toggle_row(ui, &mut on, "Count data usage", EXPLANATION).changed() {
             req.send(client, Request::SetDataUsage { enabled: on });
             self.refresh_soon();
         }
-        ui.weak(EXPLANATION);
         if !s.config.settings.data_usage {
             self.confirm_reset = false;
             return;
         }
         self.poll(client, req);
         if self.report.is_none() {
-            ui.add_space(8.0);
+            ui.add_space(theme::SM);
             ui.spinner();
             return;
         }
-        ui.add_space(8.0);
+        ui.add_space(theme::SM);
         ui.horizontal_wrapped(|ui| {
             for p in Period::ALL {
                 ui.selectable_value(&mut self.period, p, p.label());
             }
         });
-        ui.add_space(6.0);
+        ui.add_space(theme::SM);
         if self.tables.as_ref().is_none_or(|t| t.0 != self.period) {
             if let Some(r) = self.report.as_ref() {
                 let agg = |by| aggregate(r, self.period, &r.today, by);
@@ -240,44 +240,65 @@ impl UsageView {
         .enumerate()
         {
             let rows = &tables[i];
-            ui.add_space(6.0);
-            ui.label(RichText::new(title).strong());
-            if rows.is_empty() {
-                ui.weak("Nothing yet");
-                continue;
-            }
-            // Cap the Name cell so Up/Down/Total always stay on screen.
-            let name_w = (ui.available_width() - 3.0 * 70.0).max(80.0);
-            egui::Grid::new(title)
-                .striped(true)
-                .min_col_width(56.0)
-                .show(ui, |ui| {
-                    for h in ["Name", "Up", "Down", "Total"] {
-                        ui.label(RichText::new(h).strong());
-                    }
-                    ui.end_row();
-                    for (name, up, down) in rows.iter().cloned() {
-                        let shown = match by {
-                            By::Group => group_name(&name),
-                            By::Proxy => proxy_name(&name),
-                            By::App => name,
-                        };
-                        ui.scope(|ui| {
-                            ui.set_max_width(name_w);
-                            ui.add(egui::Label::new(shown).truncate());
-                        });
-                        ui.label(fmt_bytes(up));
-                        ui.label(fmt_bytes(down));
-                        ui.label(fmt_bytes(up.saturating_add(down)));
+            widgets::card(ui, |ui| {
+                widgets::section(ui, title);
+                if rows.is_empty() {
+                    widgets::empty(ui, "Nothing yet");
+                    return;
+                }
+                // Cap the Name cell so Up/Down/Total always stay on screen.
+                let value_w =
+                    ((ui.available_width() - theme::SM * 3.0) / 5.0).max(theme::ROW_HEIGHT);
+                let name_w =
+                    (ui.available_width() - 3.0 * (value_w + theme::SM)).max(theme::ROW_HEIGHT);
+                egui::Grid::new(title)
+                    .striped(true)
+                    .min_col_width(theme::ROW_HEIGHT)
+                    .spacing(egui::vec2(theme::SM, theme::XS))
+                    .show(ui, |ui| {
+                        ui.add_sized(
+                            [name_w, theme::ROW_HEIGHT],
+                            egui::Label::new(RichText::new("Name").strong()),
+                        );
+                        for h in ["Up", "Down", "Total"] {
+                            ui.allocate_ui_with_layout(
+                                egui::vec2(value_w, theme::ROW_HEIGHT),
+                                egui::Layout::right_to_left(egui::Align::Center),
+                                |ui| {
+                                    ui.label(RichText::new(h).strong());
+                                },
+                            );
+                        }
                         ui.end_row();
-                    }
-                });
+                        for (name, up, down) in rows.iter().cloned() {
+                            let shown = match by {
+                                By::Group => group_name(&name),
+                                By::Proxy => proxy_name(&name),
+                                By::App => name,
+                            };
+                            ui.add_sized(
+                                [name_w, theme::ROW_HEIGHT],
+                                egui::Label::new(shown).truncate(),
+                            );
+                            for value in [up, down, up.saturating_add(down)] {
+                                ui.allocate_ui_with_layout(
+                                    egui::vec2(value_w, theme::ROW_HEIGHT),
+                                    egui::Layout::right_to_left(egui::Align::Center),
+                                    |ui| {
+                                        ui.monospace(fmt_bytes(value));
+                                    },
+                                );
+                            }
+                            ui.end_row();
+                        }
+                    });
+            });
         }
-        ui.add_space(10.0);
+        ui.add_space(theme::MD);
         if self.confirm_reset {
             ui.horizontal_wrapped(|ui| {
                 ui.label("Delete all data usage history?");
-                if ui.button("Yes").clicked() {
+                if widgets::button(ui, "Yes", ButtonKind::Danger).clicked() {
                     req.send(client, Request::ResetUsage);
                     // A GetUsage sent before the reset must not bring the old totals back.
                     self.pending = None;
@@ -286,11 +307,11 @@ impl UsageView {
                     self.confirm_reset = false;
                     self.refresh_soon();
                 }
-                if ui.button("No").clicked() {
+                if widgets::button(ui, "No", ButtonKind::Secondary).clicked() {
                     self.confirm_reset = false;
                 }
             });
-        } else if ui.button("Reset").clicked() {
+        } else if widgets::button(ui, "Reset", ButtonKind::Danger).clicked() {
             self.confirm_reset = true;
         }
     }
