@@ -9,7 +9,8 @@ use q2route_core::dns::parse_query;
 use q2route_core::proxy::{decode_udp, encode_udp, Target};
 use q2route_core::ruleset::RuleSet;
 use q2route_service::domain_test::{
-    run_domain_test, Connector, RealConnector, RealResolver, Resolver,
+    run_domain_test, run_domain_test_with_deadline, Connector, RealConnector, RealResolver,
+    Resolver,
 };
 use q2route_service::ipc_server::BoxFuture;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -94,10 +95,12 @@ struct SpyNet {
     proxy_resolve_calls: AtomicUsize,
     direct_connect_calls: AtomicUsize,
     proxy_connect_calls: AtomicUsize,
+    direct_addrs: Mutex<Vec<SocketAddr>>,
     proxy_targets: Mutex<Vec<Target>>,
     direct_ips: Mutex<Vec<IpAddr>>,
     proxy_ips: Mutex<Vec<IpAddr>>,
     stall_connect: bool,
+    fail_direct_connect: bool,
 }
 
 impl SpyNet {
@@ -149,14 +152,18 @@ impl Resolver for SpyNet {
 impl Connector for SpyNet {
     fn connect_direct<'a>(
         &'a self,
-        _addrs: &'a [SocketAddr],
+        addrs: &'a [SocketAddr],
         timeout: Duration,
     ) -> BoxFuture<'a, Result<(), String>> {
         Box::pin(async move {
             self.direct_connect_calls.fetch_add(1, Ordering::SeqCst);
+            self.direct_addrs.lock().unwrap().extend_from_slice(addrs);
             if self.stall_connect {
                 tokio::time::sleep(timeout + Duration::from_millis(200)).await;
                 return Err("connection timed out".into());
+            }
+            if self.fail_direct_connect {
+                return Err("connection refused".into());
             }
             Ok(())
         })
@@ -277,13 +284,14 @@ async fn decision_direct_proxy_catchall_app_ip_and_nomatch() {
 async fn leak_test_proxy_domain_never_touches_direct_dns_or_connect() {
     let cfg = test_config();
     let rs = RuleSet::compile(&cfg).unwrap();
-    let spy = SpyNet::with_direct_ip("1.2.3.4".parse().unwrap());
 
+    // Domain-rule Proxy group (`proxy-grp`)
+    let spy = SpyNet::with_direct_ip("1.2.3.4".parse().unwrap());
     let res = run_domain_test(
         &cfg,
         &rs,
         &[],
-        "https://Sub.Proxied.Example/path",
+        "https://Proxied.Example/path",
         None,
         &spy,
         &spy,
@@ -291,14 +299,39 @@ async fn leak_test_proxy_domain_never_touches_direct_dns_or_connect() {
     )
     .await
     .unwrap();
-
     assert_eq!(res.route, Route::Proxy("v2ray".into()));
+    assert_eq!(res.group_id.as_deref(), Some("proxy-grp"));
     assert_eq!(spy.direct_resolve_calls.load(Ordering::SeqCst), 0);
     assert_eq!(spy.direct_connect_calls.load(Ordering::SeqCst), 0);
     assert_eq!(spy.proxy_resolve_calls.load(Ordering::SeqCst), 1);
     assert_eq!(spy.proxy_connect_calls.load(Ordering::SeqCst), 1);
     assert_eq!(
         *spy.proxy_targets.lock().unwrap(),
+        vec![Target::Domain("proxied.example".into(), 443)]
+    );
+
+    // Catch-all Proxy group (`everything-else`)
+    let spy_ca = SpyNet::with_direct_ip("1.2.3.4".parse().unwrap());
+    let res_ca = run_domain_test(
+        &cfg,
+        &rs,
+        &[],
+        "https://Sub.Proxied.Example/path",
+        None,
+        &spy_ca,
+        &spy_ca,
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+    assert_eq!(res_ca.route, Route::Proxy("v2ray".into()));
+    assert_eq!(res_ca.group_id.as_deref(), Some("everything-else"));
+    assert_eq!(spy_ca.direct_resolve_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(spy_ca.direct_connect_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(spy_ca.proxy_resolve_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(spy_ca.proxy_connect_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        *spy_ca.proxy_targets.lock().unwrap(),
         vec![Target::Domain("sub.proxied.example".into(), 443)]
     );
 }
@@ -334,27 +367,8 @@ async fn block_route_makes_no_network_calls() {
 #[tokio::test]
 async fn connect_timeout_reports_error_quickly() {
     let cfg = test_config();
-    let rs = RuleSet::compile(&cfg).unwrap();
     let spy = SpyNet::stalling();
 
-    let res = tokio::time::timeout(
-        Duration::from_millis(50),
-        run_domain_test(
-            &cfg,
-            &rs,
-            &[],
-            "direct.example",
-            None,
-            &spy,
-            &spy,
-            Duration::from_millis(30),
-        ),
-    )
-    .await;
-    // Wait: SpyNet::connect_direct sleeps timeout+200ms; let's test the real timeout wrapper!
-    assert!(res.is_err() || res.unwrap().unwrap().error.is_some());
-
-    // Now test with a real silent TCP listener on loopback and RealConnector + 50ms timeout:
     let silent = TcpListener::bind("127.0.0.1:0").await.unwrap();
     let silent_port = silent.local_addr().unwrap().port();
     let mut cfg_silent = cfg.clone();
@@ -381,6 +395,98 @@ async fn connect_timeout_reports_error_quickly() {
         "expected timeout error, got {:?}",
         res.error
     );
+}
+
+#[tokio::test]
+async fn direct_connect_filters_out_proxied_resolved_ips() {
+    let cfg = test_config();
+    let rs = RuleSet::compile(&cfg).unwrap();
+    let direct_ip: IpAddr = "198.51.100.42".parse().unwrap();
+    let proxied_ip: IpAddr = "93.184.216.34".parse().unwrap();
+
+    let mut spy = SpyNet::default();
+    *spy.proxy_ips.lock().unwrap() = vec![direct_ip, proxied_ip];
+    spy.fail_direct_connect = true;
+
+    let res = run_domain_test(
+        &cfg,
+        &rs,
+        &[],
+        "dual.example",
+        None,
+        &spy,
+        &spy,
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+
+    assert_eq!(res.route, Route::Direct);
+    assert_eq!(res.resolved, vec![direct_ip, proxied_ip]);
+    assert_eq!(res.error.as_deref(), Some("connection refused"));
+    assert_eq!(
+        *spy.direct_addrs.lock().unwrap(),
+        vec![SocketAddr::new(direct_ip, 443)],
+        "connect_direct must never receive proxied IP"
+    );
+}
+
+#[tokio::test]
+async fn overall_deadline_returns_domain_test_error() {
+    let cfg = test_config();
+    let rs = RuleSet::compile(&cfg).unwrap();
+    let spy = SpyNet::stalling();
+
+    let res = run_domain_test_with_deadline(
+        &cfg,
+        &rs,
+        &[],
+        "direct.example",
+        None,
+        &spy,
+        &spy,
+        Duration::from_secs(5),
+        Duration::from_millis(40),
+    )
+    .await
+    .unwrap();
+
+    assert!(res.connect_ms.is_none());
+    assert!(
+        res.error
+            .as_deref()
+            .is_some_and(|e| e.contains("timed out after")),
+        "expected overall deadline error, got {:?}",
+        res.error
+    );
+}
+
+#[tokio::test]
+async fn bootstrap_direct_is_noted_in_reason() {
+    let cfg = test_config();
+    let rs = RuleSet::compile(&cfg).unwrap();
+    let spy = SpyNet::with_direct_ip("203.0.113.5".parse().unwrap());
+
+    let res = run_domain_test(
+        &cfg,
+        &rs,
+        &["vpn.example.com".into()],
+        "vpn.example.com",
+        None,
+        &spy,
+        &spy,
+        Duration::from_secs(1),
+    )
+    .await
+    .unwrap();
+
+    assert!(
+        res.reason.contains("DNS resolved directly: proxy server"),
+        "expected bootstrap note in reason, got {:?}",
+        res.reason
+    );
+    assert_eq!(spy.direct_resolve_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(spy.proxy_resolve_calls.load(Ordering::SeqCst), 0);
 }
 
 fn dns_a_reply(q: &[u8], ip: Ipv4Addr) -> Vec<u8> {

@@ -3,11 +3,10 @@
 use std::net::IpAddr;
 
 use eframe::egui::{self, Color32, RichText};
-use q2route_core::config::{Group, GroupId, Rule};
+use q2route_core::config::{Config, Group, GroupId, Rule};
 use q2route_core::decide::Route;
 use q2route_core::ipc::{DomainTestResult, Request, Response, StateSnapshot};
 use q2route_core::matchers::DomainPattern;
-use q2route_core::suggest::domain_patterns;
 use tokio::sync::oneshot;
 
 use crate::client::Client;
@@ -31,18 +30,26 @@ pub fn pattern_preview(host: &str, mode: PatternMode) -> (String, String) {
             format!("Matches only '{clean}' (not subdomains)."),
         ),
         PatternMode::Wildcard => {
-            let pats = domain_patterns(&clean);
-            let pat = pats
-                .into_iter()
-                .nth(1)
-                .unwrap_or_else(|| format!("*.{clean}"));
-            let base = pat.strip_prefix("*.").unwrap_or(&pat);
+            let pat = format!("*.{clean}");
             (
-                pat.clone(),
-                format!("Matches '{base}' and all subdomains (e.g. sub.{base})."),
+                pat,
+                format!("Matches '{clean}' and all subdomains (e.g. sub.{clean})."),
             )
         }
     }
+}
+
+/// Hint when the user typed a bare exe name while path-based app rules exist.
+pub fn bare_app_hint(app: &str, cfg: &Config) -> Option<&'static str> {
+    let trimmed = app.trim();
+    if trimmed.is_empty() || trimmed.contains('\\') || trimmed.contains('/') {
+        return None;
+    }
+    let has_path_rule = cfg
+        .app_rules
+        .iter()
+        .any(|r| r.enabled && (r.app.contains('\\') || r.app.contains('/')));
+    has_path_rule.then_some("Pick the app to match path-based app rules.")
 }
 
 /// True if `group` already has a pure-domain rule matching `host`.
@@ -232,6 +239,10 @@ impl DomainTestView {
             } else if close {
                 self.picking_app = None;
             }
+        }
+
+        if let Some(hint) = bare_app_hint(&self.app, &snap.config) {
+            ui.weak(hint);
         }
 
         if trigger_test && !busy && client.connected() {
@@ -427,7 +438,7 @@ impl DomainTestView {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use q2route_core::config::Action;
+    use q2route_core::config::{Action, AppRule};
 
     #[test]
     fn pattern_preview_exact_and_wildcard() {
@@ -440,9 +451,29 @@ mod tests {
         assert!(desc.contains("example.com"));
         assert!(desc.contains("subdomains"));
 
-        let (pat, desc) = pattern_preview("www.example.com", PatternMode::Wildcard);
-        assert_eq!(pat, "*.example.com");
-        assert!(desc.contains("example.com"));
+        let (pat, _) = pattern_preview("bbc.co.uk", PatternMode::Wildcard);
+        assert_eq!(pat, "*.bbc.co.uk");
+
+        let (pat, _) = pattern_preview("www.example.com", PatternMode::Wildcard);
+        assert_eq!(pat, "*.www.example.com");
+    }
+
+    #[test]
+    fn bare_app_hint_triggers_only_for_bare_name_with_path_rules() {
+        let mut cfg = Config::seed();
+        assert_eq!(bare_app_hint("chrome.exe", &cfg), None);
+
+        cfg.app_rules.push(AppRule {
+            app: r"C:\Program Files\App\app.exe".into(),
+            action: Action::Direct,
+            enabled: true,
+        });
+        assert_eq!(
+            bare_app_hint("chrome.exe", &cfg),
+            Some("Pick the app to match path-based app rules.")
+        );
+        assert_eq!(bare_app_hint(r"C:\Tools\chrome.exe", &cfg), None);
+        assert_eq!(bare_app_hint("", &cfg), None);
     }
 
     #[test]

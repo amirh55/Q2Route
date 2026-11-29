@@ -600,17 +600,24 @@ pub(crate) async fn resolve_via_proxy(
             return Err("mismatched DNS transaction id".into());
         }
         if msg.get(2).is_some_and(|b| b & 0x02 != 0) {
-            return resolve_via_proxy_tcp(p, resolver, &query, timeout).await;
+            return resolve_via_proxy_tcp(p, resolver, name, &query, timeout).await;
         }
-        let (_, ips) = answers(msg);
+        let (ans_name, ips) = answers(msg);
+        if !ans_name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name.trim_end_matches('.')))
+        {
+            return Err("mismatched DNS answer name".into());
+        }
         return Ok(dedup_ips(ips.into_iter().map(|(ip, _)| ip)));
     }
-    resolve_via_proxy_tcp(p, resolver, &query, timeout).await
+    resolve_via_proxy_tcp(p, resolver, name, &query, timeout).await
 }
 
 async fn resolve_via_proxy_tcp(
     p: &ProxyProfile,
     resolver: SocketAddr,
+    name: &str,
     query: &[u8],
     timeout: Duration,
 ) -> Result<Vec<IpAddr>, String> {
@@ -637,7 +644,13 @@ async fn resolve_via_proxy_tcp(
         if response_id(&resp) != Some(1) {
             return Err("mismatched DNS transaction id".into());
         }
-        let (_, ips) = answers(&resp);
+        let (ans_name, ips) = answers(&resp);
+        if !ans_name
+            .as_deref()
+            .is_some_and(|n| n.eq_ignore_ascii_case(name.trim_end_matches('.')))
+        {
+            return Err("mismatched DNS answer name".into());
+        }
         Ok(dedup_ips(ips.into_iter().map(|(ip, _)| ip)))
     })
 }

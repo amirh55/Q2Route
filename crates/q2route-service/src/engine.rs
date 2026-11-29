@@ -875,7 +875,7 @@ impl Inner {
                 let cfg = self.relay().cfg.load_full();
                 let rs = self.relay().rules.load_full();
                 let auto = self.relay().proxy_servers.load_full();
-                match crate::domain_test::run_domain_test(
+                match crate::domain_test::run_domain_test_with_deadline(
                     &cfg,
                     &rs,
                     &auto,
@@ -884,6 +884,7 @@ impl Inner {
                     &crate::domain_test::RealResolver,
                     &crate::domain_test::RealConnector,
                     crate::domain_test::DOMAIN_TEST_TIMEOUT,
+                    crate::domain_test::DOMAIN_TEST_DEADLINE,
                 )
                 .await
                 {

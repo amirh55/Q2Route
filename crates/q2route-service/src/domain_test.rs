@@ -24,6 +24,7 @@ use crate::dns_proxy::{bootstrap_direct, resolve_via_proxy};
 use crate::ipc_server::BoxFuture;
 
 pub const DOMAIN_TEST_TIMEOUT: Duration = Duration::from_secs(5);
+pub const DOMAIN_TEST_DEADLINE: Duration = Duration::from_secs(8);
 
 /// Non-matching public TEST-NET-3 IP used to probe whether `decide` depends on
 /// the resolved IP (e.g. GeoIP or IP/CIDR rules).
@@ -169,6 +170,61 @@ fn decide_flow(
 }
 
 #[allow(clippy::too_many_arguments)]
+pub async fn run_domain_test_with_deadline(
+    cfg: &Config,
+    rs: &RuleSet,
+    auto_proxy_servers: &[String],
+    target: &str,
+    app: Option<&str>,
+    resolver: &dyn Resolver,
+    connector: &dyn Connector,
+    timeout: Duration,
+    deadline: Duration,
+) -> Result<DomainTestResult, String> {
+    match tokio::time::timeout(
+        deadline,
+        run_domain_test(
+            cfg,
+            rs,
+            auto_proxy_servers,
+            target,
+            app,
+            resolver,
+            connector,
+            timeout,
+        ),
+    )
+    .await
+    {
+        Ok(res) => res,
+        Err(_) => {
+            let (host, port) =
+                parse_target(target).unwrap_or_else(|_| (target.trim().to_string(), 443));
+            let msg = if deadline >= Duration::from_secs(1) {
+                format!("timed out after {} s", deadline.as_secs())
+            } else {
+                format!("timed out after {} ms", deadline.as_millis())
+            };
+            Ok(DomainTestResult {
+                host,
+                port,
+                route: Route::Block,
+                group_id: None,
+                group_name: None,
+                reason: "timed out".into(),
+                app_rule: app
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string),
+                resolved: vec![],
+                connect_ms: None,
+                error: Some(msg),
+            })
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub async fn run_domain_test(
     cfg: &Config,
     rs: &RuleSet,
@@ -199,13 +255,20 @@ pub async fn run_domain_test(
     let ip_lit: Option<IpAddr> = host.parse().ok();
     let mut resolved = Vec::new();
     let mut dns_error: Option<String> = None;
+    let mut bootstrap_label: Option<&'static str> = None;
 
-    let (route, info, ip_dependent) = if let Some(ip) = ip_lit {
+    let (route, info, ip_dependent, direct_addrs) = if let Some(ip) = ip_lit {
         resolved.push(ip);
         let (r, i) = decide_flow(rs, &tree, &excluded, pid, SocketAddr::new(ip, port), None);
-        (r, i, false)
+        let direct = if r == Route::Direct {
+            vec![SocketAddr::new(ip, port)]
+        } else {
+            vec![]
+        };
+        (r, i, false, direct)
     } else {
-        let dns_route = if bootstrap_direct(cfg, auto_proxy_servers, &host).is_some() {
+        let dns_route = if let Some(label) = bootstrap_direct(cfg, auto_proxy_servers, &host) {
+            bootstrap_label = Some(label);
             Route::Direct
         } else {
             decide_dns_for_process(rs, &tree, &excluded, pid, &host).0
@@ -242,17 +305,36 @@ pub async fn run_domain_test(
             }
         }
 
-        let probe_ip = resolved.first().copied().unwrap_or(PROBE_IP_A);
-        let (r, i) = decide_flow(
-            rs,
-            &tree,
-            &excluded,
-            pid,
-            SocketAddr::new(probe_ip, port),
-            Some(&host),
-        );
-        let ip_dependent = if let Some(real_ip) = resolved.first().copied() {
-            let baseline_ip = if real_ip == PROBE_IP_A {
+        let per_ip: Vec<(IpAddr, Route, MatchInfo)> = resolved
+            .iter()
+            .map(|&ip| {
+                let (r, i) = decide_flow(
+                    rs,
+                    &tree,
+                    &excluded,
+                    pid,
+                    SocketAddr::new(ip, port),
+                    Some(&host),
+                );
+                (ip, r, i)
+            })
+            .collect();
+
+        let (r, i) = if let Some((_, first_r, first_i)) = per_ip.first() {
+            (first_r.clone(), first_i.clone())
+        } else {
+            decide_flow(
+                rs,
+                &tree,
+                &excluded,
+                pid,
+                SocketAddr::new(PROBE_IP_A, port),
+                Some(&host),
+            )
+        };
+
+        let ip_dependent = per_ip.iter().any(|(ip, ir, ii)| {
+            let baseline_ip = if *ip == PROBE_IP_A {
                 PROBE_IP_B
             } else {
                 PROBE_IP_A
@@ -265,11 +347,16 @@ pub async fn run_domain_test(
                 SocketAddr::new(baseline_ip, port),
                 Some(&host),
             );
-            br != r || bi.group_id != i.group_id || bi.reason != i.reason
-        } else {
-            false
-        };
-        (r, i, ip_dependent)
+            br != *ir || bi.group_id != ii.group_id || bi.reason != ii.reason
+        });
+
+        let direct_addrs: Vec<SocketAddr> = per_ip
+            .iter()
+            .filter(|(_, ir, _)| *ir == Route::Direct)
+            .map(|(ip, _, _)| SocketAddr::new(*ip, port))
+            .collect();
+
+        (r, i, ip_dependent, direct_addrs)
     };
 
     let group_name = info.group_id.as_ref().and_then(|gid| {
@@ -297,6 +384,9 @@ pub async fn run_domain_test(
     if ip_dependent {
         reason.push_str(" (matched resolved IP)");
     }
+    if let Some(label) = bootstrap_label {
+        reason.push_str(&format!(" (DNS resolved directly: {label})"));
+    }
 
     let (connect_ms, error) = match &route {
         Route::Block => (None, None),
@@ -306,13 +396,14 @@ pub async fn run_domain_test(
                     None,
                     dns_error.or_else(|| Some("DNS resolution returned no addresses".into())),
                 )
+            } else if direct_addrs.is_empty() {
+                (
+                    None,
+                    Some("no resolved IP decided Direct (refusing to connect directly)".into()),
+                )
             } else {
-                let addrs: Vec<SocketAddr> = resolved
-                    .iter()
-                    .map(|&ip| SocketAddr::new(ip, port))
-                    .collect();
                 let t0 = Instant::now();
-                match connector.connect_direct(&addrs, timeout).await {
+                match connector.connect_direct(&direct_addrs, timeout).await {
                     Ok(()) => (
                         Some(t0.elapsed().as_millis().min(u32::MAX as u128) as u32),
                         None,
