@@ -108,15 +108,14 @@ impl DnsView {
     pub fn show(&mut self, ui: &mut egui::Ui, snap: Option<&StateSnapshot>, client: &Client) {
         let Some(s) = snap else { return };
         self.poll();
-        self.domain_test.show(ui, s, client);
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(8.0);
         let current = &s.config.settings.dns;
         let form = self
             .form
             .get_or_insert_with(|| Form::from_settings(current));
         widgets::header(ui, "DNS", EXPLANATION);
+        ui.add_space(theme::SM);
+        let domain_test = &mut self.domain_test;
+        widgets::card(ui, |ui| domain_test.show(ui, s, client));
         ui.add_space(theme::SM);
         let busy = matches!(self.pending, Pending::Waiting(..));
         widgets::card(ui, |ui| {

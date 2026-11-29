@@ -2,7 +2,7 @@
 
 use std::net::IpAddr;
 
-use eframe::egui::{self, Color32, RichText};
+use eframe::egui::{self, RichText};
 use q2route_core::config::{Config, Group, GroupId, Rule};
 use q2route_core::decide::Route;
 use q2route_core::ipc::{DomainTestResult, Request, Response, StateSnapshot};
@@ -10,6 +10,7 @@ use q2route_core::matchers::DomainPattern;
 use tokio::sync::oneshot;
 
 use crate::client::Client;
+use crate::theme::{self, widgets, ButtonKind, MessageKind};
 use crate::views::connections::route_label;
 use crate::views::dashboard;
 use crate::views::groups::ProcPicker;
@@ -37,6 +38,15 @@ pub fn pattern_preview(host: &str, mode: PatternMode) -> (String, String) {
             )
         }
     }
+}
+
+/// The service hit its overall deadline: the route was never decided.
+pub fn is_timed_out(res: &DomainTestResult) -> bool {
+    res.reason == "timed out"
+        && res
+            .error
+            .as_deref()
+            .is_some_and(|e| e.starts_with("timed out"))
 }
 
 /// Hint when the user typed a bare exe name while path-based app rules exist.
@@ -180,15 +190,21 @@ impl DomainTestView {
     pub fn show(&mut self, ui: &mut egui::Ui, snap: &StateSnapshot, client: &Client) {
         self.poll(client);
 
-        ui.heading("Test a domain");
-        ui.add_space(4.0);
+        widgets::section(ui, "Test a domain");
+        ui.label(
+            RichText::new(
+                "See which route a site takes and measure a connection through that route.",
+            )
+            .color(theme::palette(ui).secondary),
+        );
+        ui.add_space(theme::SM);
 
         let testing = matches!(self.pending_test, PendingTest::Waiting(_));
         let adding = matches!(self.pending_add, PendingAdd::Waiting(_));
         let busy = testing || adding;
 
         let mut trigger_test = false;
-        ui.horizontal(|ui| {
+        ui.horizontal_wrapped(|ui| {
             let target_resp = ui.add_enabled(
                 !busy,
                 egui::TextEdit::singleline(&mut self.target)
@@ -209,20 +225,31 @@ impl DomainTestView {
                 trigger_test = true;
             }
 
-            if ui
-                .add_enabled(!busy, egui::Button::new("Pick app…"))
-                .clicked()
-            {
+            let pick = ui
+                .add_enabled_ui(!busy, |ui| {
+                    widgets::button(ui, "Pick app…", ButtonKind::Secondary)
+                })
+                .inner;
+            if pick.clicked() {
                 self.picking_app = Some(ProcPicker::new(client));
             }
-            if !self.app.is_empty() && ui.add_enabled(!busy, egui::Button::new("Clear")).clicked() {
-                self.app.clear();
+            if !self.app.is_empty() {
+                let clear = ui
+                    .add_enabled_ui(!busy, |ui| {
+                        widgets::button(ui, "Clear", ButtonKind::Secondary)
+                    })
+                    .inner;
+                if clear.clicked() {
+                    self.app.clear();
+                }
             }
 
-            if ui
-                .add_enabled(!busy && client.connected(), egui::Button::new("Test"))
-                .clicked()
-            {
+            let test = ui
+                .add_enabled_ui(!busy && client.connected(), |ui| {
+                    widgets::button(ui, "Test", ButtonKind::Primary)
+                })
+                .inner;
+            if test.clicked() {
                 trigger_test = true;
             }
 
@@ -250,8 +277,8 @@ impl DomainTestView {
         }
 
         if let Some(err) = &self.error {
-            ui.add_space(4.0);
-            ui.colored_label(ui.visuals().error_fg_color, err);
+            ui.add_space(theme::SM);
+            widgets::message(ui, err, MessageKind::Error);
         }
 
         if let Some(res) = self.result.clone() {
@@ -268,28 +295,29 @@ impl DomainTestView {
         res: &DomainTestResult,
         busy: bool,
     ) {
-        let (badge_text, badge_color) = match &res.route {
-            Route::Direct => ("Direct".to_string(), dashboard::DIRECT),
-            Route::Block => ("Block".to_string(), dashboard::BLOCK),
-            Route::Proxy(id) => {
-                let label = dashboard::profile(&snap.config, id).map_or_else(
-                    || route_label(&res.route),
-                    |p| format!("Proxy ({})", p.name),
-                );
-                (label, dashboard::PROXY)
-            }
+        let timed_out = is_timed_out(res);
+        let badge_text = match &res.route {
+            Route::Direct => "Direct".to_string(),
+            Route::Block => "Block".to_string(),
+            Route::Proxy(id) => dashboard::profile(&snap.config, id).map_or_else(
+                || route_label(&res.route),
+                |p| format!("Proxy ({})", p.name),
+            ),
         };
 
         ui.horizontal(|ui| {
             ui.label(RichText::new(format!("{}:{}", res.host, res.port)).strong());
-            egui::Frame::NONE
-                .fill(badge_color)
-                .corner_radius(3.0)
-                .inner_margin(egui::Margin::symmetric(6, 2))
-                .show(ui, |ui| {
-                    ui.label(RichText::new(badge_text).color(Color32::WHITE).strong());
-                });
+            if timed_out {
+                // The route is unknown when the overall deadline hit; never
+                // show the placeholder Block route as if it were a decision.
+                ui.label(RichText::new("Timed out").color(theme::palette(ui).warning));
+            } else {
+                widgets::route_badge(ui, &res.route, &badge_text);
+            }
         });
+        if timed_out {
+            return;
+        }
 
         egui::Grid::new("domain_test_result_grid")
             .num_columns(2)
@@ -332,7 +360,7 @@ impl DomainTestView {
                         ui.label(format!("{ms} ms"));
                     }
                     (_, _, Some(err)) => {
-                        ui.colored_label(ui.visuals().error_fg_color, err);
+                        ui.colored_label(theme::palette(ui).error, err);
                     }
                     _ => {
                         ui.label("—");
@@ -392,10 +420,12 @@ impl DomainTestView {
             ui.radio_value(&mut self.pattern_mode, PatternMode::Wildcard, "*.domain");
 
             let add_enabled = !busy && !is_ip && client.connected();
-            if ui
-                .add_enabled(add_enabled, egui::Button::new("Add"))
-                .clicked()
-            {
+            let add = ui
+                .add_enabled_ui(add_enabled, |ui| {
+                    widgets::button(ui, "Add", ButtonKind::Primary)
+                })
+                .inner;
+            if add.clicked() {
                 self.add_status = None;
                 self.pending_add = PendingAdd::Waiting(client.send(Request::AddRule {
                     group_id: current_group.id.clone(),
@@ -412,25 +442,22 @@ impl DomainTestView {
         } else {
             ui.weak(format!("Pattern '{pattern}': {preview}"));
             if duplicate {
-                ui.colored_label(
-                    Color32::from_rgb(0xee, 0xb0, 0x33),
-                    format!(
+                widgets::message(
+                    ui,
+                    &format!(
                         "'{}' is already matched by a rule in '{}'.",
                         res.host, current_group.name
                     ),
+                    MessageKind::Warning,
                 );
             }
         }
 
         if let Some(status) = &self.add_status {
             match status {
-                Ok(msg) => {
-                    ui.colored_label(Color32::from_rgb(0x66, 0xbb, 0x6a), msg);
-                }
-                Err(err) => {
-                    ui.colored_label(ui.visuals().error_fg_color, err);
-                }
-            }
+                Ok(msg) => widgets::message(ui, msg, MessageKind::Success),
+                Err(err) => widgets::message(ui, err, MessageKind::Error),
+            };
         }
     }
 }
@@ -456,6 +483,31 @@ mod tests {
 
         let (pat, _) = pattern_preview("www.example.com", PatternMode::Wildcard);
         assert_eq!(pat, "*.www.example.com");
+    }
+
+    #[test]
+    fn deadline_result_is_shown_as_timed_out_not_block() {
+        let mut res = DomainTestResult {
+            host: "slow.example".into(),
+            port: 443,
+            route: Route::Block,
+            group_id: None,
+            group_name: None,
+            reason: "timed out".into(),
+            app_rule: None,
+            resolved: vec![],
+            connect_ms: None,
+            error: Some("timed out after 8 s".into()),
+        };
+        assert!(is_timed_out(&res));
+        // A real Block decision is never mistaken for a timeout.
+        res.reason = "Group 'Ads'".into();
+        res.error = None;
+        assert!(!is_timed_out(&res));
+        // A connect timeout on a decided route keeps its route badge.
+        res.route = Route::Direct;
+        res.error = Some("connection timed out".into());
+        assert!(!is_timed_out(&res));
     }
 
     #[test]
