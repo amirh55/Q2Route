@@ -587,7 +587,7 @@ mod tests {
     fn policy_separates_boot_and_runtime_and_orders_weights() {
         let plain = BlockSpec::from_settings(&settings(false, vec![]));
         let full = BlockSpec::from_settings(&settings(true, vec![r"C:\proxy.exe".into()]));
-        assert!(BLOCK_WEIGHT < EXCEPTION_WEIGHT && EXCEPTION_WEIGHT < ROUTING_WEIGHT);
+        const { assert!(BLOCK_WEIGHT < EXCEPTION_WEIGHT && EXCEPTION_WEIGHT < ROUTING_WEIGHT) };
         assert_eq!(
             plain
                 .rules
