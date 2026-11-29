@@ -37,7 +37,8 @@ impl Theme {
 pub struct UiSettings {
     #[serde(default)]
     pub start_with_windows: bool,
-    #[serde(default)]
+    /// The window's X hides to the tray (default on; Exit from the tray quits).
+    #[serde(default = "yes")]
     pub close_to_tray: bool,
     #[serde(default)]
     pub theme: Theme,
@@ -57,7 +58,7 @@ impl Default for UiSettings {
     fn default() -> Self {
         UiSettings {
             start_with_windows: false,
-            close_to_tray: false,
+            close_to_tray: true,
             theme: Theme::Dark,
             tray_graph: true,
             check_updates: true,
@@ -161,6 +162,7 @@ close_to_tray = true
         assert!(s.check_updates);
         let empty: UiSettings = toml::from_str("").unwrap();
         assert_eq!(empty, UiSettings::default());
+        assert!(empty.close_to_tray, "the window's X hides to the tray by default");
     }
 
     #[test]

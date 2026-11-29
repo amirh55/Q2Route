@@ -559,7 +559,13 @@ impl Updater {
                     self.downloading = None;
                     match r {
                         Ok(path) => {
-                            let args = "/SILENT /SUPPRESSMSGBOXES /NORESTART";
+                            // The log makes a failed silent update diagnosable.
+                            let log = std::env::temp_dir().join("Q2Route-update.log");
+                            let args = format!(
+                                "/SILENT /SUPPRESSMSGBOXES /NORESTART /LOG=\"{}\"",
+                                log.display()
+                            );
+                            let args = args.as_str();
                             if shell_open(&path.to_string_lossy(), Some(args)) {
                                 // Setup closes this window itself once it is really
                                 // installing (after UAC); if UAC is cancelled we stay open.

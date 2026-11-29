@@ -45,8 +45,10 @@ Name: "{autoprograms}\Q2Route"; Filename: "{app}\q2route.exe"
 Name: "{autodesktop}\Q2Route"; Filename: "{app}\q2route.exe"; Tasks: desktopicon
 
 [Run]
-Filename: "{app}\q2route.exe"; Description: "Launch Q2Route"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: not SilentNoLaunch
-Filename: "{app}\q2route.exe"; Flags: nowait runasoriginaluser; Check: SilentLaunch
+; Launched through explorer.exe (as Install.cmd always did): it starts the UI in the
+; user's own desktop session, unelevated, independent of Setup's process tree.
+Filename: "{win}\explorer.exe"; Parameters: """{app}\q2route.exe"""; Description: "Launch Q2Route"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: not SilentNoLaunch
+Filename: "{win}\explorer.exe"; Parameters: """{app}\q2route.exe"""; Flags: nowait runasoriginaluser; Check: SilentLaunch
 
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM q2route.exe /F"; Flags: runhidden; RunOnceId: "KillUi"
