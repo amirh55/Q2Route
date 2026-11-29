@@ -329,7 +329,8 @@ async fn domain_test_ipc_roundtrip_and_compat() {
 
     // Backward-compatible parsing: minimal Request::TestDomain without `app`,
     // and minimal DomainTestResult without optional fields.
-    let min_req: Request = serde_json::from_str(r#"{"TestDomain":{"target":"example.com"}}"#).unwrap();
+    let min_req: Request =
+        serde_json::from_str(r#"{"TestDomain":{"target":"example.com"}}"#).unwrap();
     assert_eq!(
         min_req,
         Request::TestDomain {

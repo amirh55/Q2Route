@@ -8,7 +8,9 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use q2route_core::config::{Config, Protocol, ProxyProfile};
-use q2route_core::decide::{decide, decide_dns_for_process, Decision, FlowInfo, MatchInfo, MatchReason, Route};
+use q2route_core::decide::{
+    decide, decide_dns_for_process, Decision, FlowInfo, MatchInfo, MatchReason, Route,
+};
 use q2route_core::domain_test::parse_target;
 use q2route_core::ipc::DomainTestResult;
 use q2route_core::matchers::AppMatcher;
@@ -166,6 +168,7 @@ fn decide_flow(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub async fn run_domain_test(
     cfg: &Config,
     rs: &RuleSet,
@@ -304,11 +307,16 @@ pub async fn run_domain_test(
                     dns_error.or_else(|| Some("DNS resolution returned no addresses".into())),
                 )
             } else {
-                let addrs: Vec<SocketAddr> =
-                    resolved.iter().map(|&ip| SocketAddr::new(ip, port)).collect();
+                let addrs: Vec<SocketAddr> = resolved
+                    .iter()
+                    .map(|&ip| SocketAddr::new(ip, port))
+                    .collect();
                 let t0 = Instant::now();
                 match connector.connect_direct(&addrs, timeout).await {
-                    Ok(()) => (Some(t0.elapsed().as_millis().min(u32::MAX as u128) as u32), None),
+                    Ok(()) => (
+                        Some(t0.elapsed().as_millis().min(u32::MAX as u128) as u32),
+                        None,
+                    ),
                     Err(e) => (None, Some(e)),
                 }
             }
@@ -334,7 +342,10 @@ pub async fn run_domain_test(
             };
             let t0 = Instant::now();
             match connector.connect_proxy(profile, &target, timeout).await {
-                Ok(()) => (Some(t0.elapsed().as_millis().min(u32::MAX as u128) as u32), None),
+                Ok(()) => (
+                    Some(t0.elapsed().as_millis().min(u32::MAX as u128) as u32),
+                    None,
+                ),
                 Err(e) => (None, Some(e)),
             }
         }

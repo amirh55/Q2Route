@@ -585,9 +585,7 @@ pub(crate) async fn resolve_via_proxy(
 ) -> Result<Vec<IpAddr>, String> {
     let query = build_query(1, name, 1).ok_or_else(|| format!("invalid DNS name '{name}'"))?;
     if p.kind == ProxyKind::Socks5 {
-        let (_ctl, sock) = open_udp_upstream(p, timeout)
-            .await
-            .map_err(|(e, _)| e)?;
+        let (_ctl, sock) = open_udp_upstream(p, timeout).await.map_err(|(e, _)| e)?;
         sock.send(&encode_udp(resolver, &query))
             .await
             .map_err(|e| format!("proxied DNS send failed: {e}"))?;

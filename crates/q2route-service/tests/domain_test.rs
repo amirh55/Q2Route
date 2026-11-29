@@ -252,8 +252,7 @@ async fn decision_direct_proxy_catchall_app_ip_and_nomatch() {
     // 6. No catch-all fails closed to Block
     let mut no_catch = cfg.clone();
     no_catch.groups.retain(|g| !g.catch_all);
-    let rs_no_catch =
-        RuleSet::compile(&no_catch).unwrap();
+    let rs_no_catch = RuleSet::compile(&no_catch).unwrap();
     let spy = SpyNet::default();
     let res = run_domain_test(
         &no_catch,
@@ -360,8 +359,7 @@ async fn connect_timeout_reports_error_quickly() {
     let silent_port = silent.local_addr().unwrap().port();
     let mut cfg_silent = cfg.clone();
     cfg_silent.proxies[0].port = silent_port;
-    let rs_silent =
-        RuleSet::compile(&cfg_silent).unwrap();
+    let rs_silent = RuleSet::compile(&cfg_silent).unwrap();
 
     let res = run_domain_test(
         &cfg_silent,
@@ -377,7 +375,9 @@ async fn connect_timeout_reports_error_quickly() {
     .unwrap();
     assert!(res.connect_ms.is_none());
     assert!(
-        res.error.as_deref().is_some_and(|e| e.contains("timed out")),
+        res.error
+            .as_deref()
+            .is_some_and(|e| e.contains("timed out")),
         "expected timeout error, got {:?}",
         res.error
     );
@@ -389,7 +389,7 @@ fn dns_a_reply(q: &[u8], ip: Ipv4Addr) -> Vec<u8> {
     r[3] = 0x80;
     r[6] = 0;
     r[7] = 1; // ANCOUNT = 1
-    // Pointer to question name at offset 12 (0xc00c), TYPE=A, CLASS=IN, TTL=60, RDLEN=4, IP
+              // Pointer to question name at offset 12 (0xc00c), TYPE=A, CLASS=IN, TTL=60, RDLEN=4, IP
     r.extend_from_slice(&[0xc0, 0x0c, 0, 1, 0, 1, 0, 0, 0, 60, 0, 4]);
     r.extend_from_slice(&ip.octets());
     r
@@ -448,10 +448,10 @@ async fn end_to_end_loopback_socks5_domain_test() {
                     s.read_exact(&mut host).await.unwrap();
                     let mut port_b = [0u8; 2];
                     s.read_exact(&mut port_b).await.unwrap();
-                    seen_connect_srv.lock().unwrap().push((
-                        String::from_utf8(host).unwrap(),
-                        u16::from_be_bytes(port_b),
-                    ));
+                    seen_connect_srv
+                        .lock()
+                        .unwrap()
+                        .push((String::from_utf8(host).unwrap(), u16::from_be_bytes(port_b)));
                     s.write_all(&[5, 0, 0, 1, 127, 0, 0, 1, 0, 0])
                         .await
                         .unwrap();
@@ -480,7 +480,10 @@ async fn end_to_end_loopback_socks5_domain_test() {
     .unwrap();
 
     assert_eq!(res.route, Route::Proxy("v2ray".into()));
-    assert_eq!(res.resolved, vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]);
+    assert_eq!(
+        res.resolved,
+        vec![IpAddr::V4(Ipv4Addr::new(93, 184, 216, 34))]
+    );
     assert!(res.connect_ms.is_some());
     assert_eq!(res.error, None);
     assert_eq!(

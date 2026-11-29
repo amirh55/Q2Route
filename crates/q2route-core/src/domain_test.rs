@@ -100,7 +100,9 @@ fn validate_domain(host: &str) -> Result<(), String> {
             return Err(format!("domain label '{label}' is too long"));
         }
         if label.starts_with('-') || label.ends_with('-') {
-            return Err(format!("domain label '{label}' cannot start or end with '-'"));
+            return Err(format!(
+                "domain label '{label}' cannot start or end with '-'"
+            ));
         }
         if !label
             .chars()
