@@ -214,6 +214,14 @@ pub struct Settings {
     /// Count proxied traffic per group, app and proxy (the Data usage page). Off by default.
     #[serde(default)]
     pub data_usage: bool,
+    /// Persist fail-closed protection when routing is absent.
+    #[serde(default)]
+    pub kill_switch: bool,
+    #[serde(default = "yes")]
+    pub kill_switch_allow_lan: bool,
+    /// Absolute executable paths exempted from kill-switch blocking.
+    #[serde(default)]
+    pub kill_switch_apps: Vec<String>,
 }
 
 impl Default for Settings {
@@ -227,6 +235,9 @@ impl Default for Settings {
             dns: DnsSettings::default(),
             proxy_ipv6: true,
             data_usage: false,
+            kill_switch: false,
+            kill_switch_allow_lan: true,
+            kill_switch_apps: Vec::new(),
         }
     }
 }
@@ -522,6 +533,19 @@ impl Config {
             }
             if g.catch_all && i + 1 != self.groups.len() {
                 return bad(format!("catch-all group '{}' must be last", g.id));
+            }
+        }
+        // Check even while disabled, without probing the filesystem: saved
+        // exceptions must be safe to enable later and may not be installed yet.
+        for app in &self.settings.kill_switch_apps {
+            let path = Path::new(app);
+            if app.contains('\0')
+                || !path.is_absolute()
+                || !app.to_ascii_lowercase().ends_with(".exe")
+            {
+                return bad(format!(
+                    "kill-switch app '{app}' must be an absolute executable (.exe) path without NUL"
+                ));
             }
         }
         let dns = &self.settings.dns;

@@ -24,7 +24,7 @@ const TICK: Duration = Duration::from_millis(250);
 pub enum TrayAction {
     Open,
     Exit,
-    Send(Request),
+    Send(Box<Request>),
 }
 
 /// Everything the menu shows; the menu is rebuilt only when this changes.
@@ -86,7 +86,7 @@ impl MenuModel {
         } else {
             ("Start", Request::Start)
         };
-        let toggle = plain(label, self.connected, TrayAction::Send(req));
+        let toggle = plain(label, self.connected, TrayAction::Send(Box::new(req)));
         let exit = plain("Exit", true, TrayAction::Exit);
         let _ = menu.append(&open);
         let _ = menu.append(&toggle);
@@ -108,7 +108,7 @@ impl MenuModel {
                     group_id: id.clone(),
                     action: a,
                 };
-                actions.insert(i.id().clone(), TrayAction::Send(req));
+                actions.insert(i.id().clone(), TrayAction::Send(Box::new(req)));
                 let _ = sub.append(&i);
             }
             let _ = menu.append(&sub);
@@ -251,6 +251,8 @@ mod tests {
     fn snap(running: bool) -> StateSnapshot {
         StateSnapshot {
             running,
+            kill_switch_active: false,
+            kill_switch_skipped_apps: vec![],
             config: Config::seed(),
             groups: Default::default(),
             proxy_up: Default::default(),
@@ -258,6 +260,19 @@ mod tests {
             total_down_bps: 2_400_000,
             proxy_servers: vec![],
         }
+    }
+
+    #[test]
+    fn tray_actions_stay_compact_and_preserve_request_payload() {
+        assert!(std::mem::size_of::<TrayAction>() <= 32);
+        let request = Request::SetKillSwitch {
+            enabled: false,
+            allow_lan: true,
+            apps: vec![r"C:\Allowed.exe".into()],
+        };
+        let action = TrayAction::Send(request.clone().into());
+        assert_eq!(action.clone(), action);
+        assert_eq!(action, TrayAction::Send(request.into()));
     }
 
     #[test]

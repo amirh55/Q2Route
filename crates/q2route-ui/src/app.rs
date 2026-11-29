@@ -68,6 +68,9 @@ pub struct Requests {
     app_rule_write: Option<AppRuleWrite>,
     app_rules: Option<Vec<q2route_core::config::AppRule>>,
     observed_app_rules: Option<Vec<q2route_core::config::AppRule>>,
+    kill_switch_write: Option<AppRuleWrite>,
+    kill_switch: Option<settings_view::KillSwitchDraft>,
+    observed_kill_switch: Option<settings_view::KillSwitchDraft>,
 }
 
 /// One global gate, shared by every app-rule editor, including while hidden.
@@ -77,6 +80,71 @@ enum AppRuleWrite {
 }
 
 impl Requests {
+    pub fn kill_switch_ready(&self) -> bool {
+        self.kill_switch.is_some() && self.kill_switch_write.is_none()
+    }
+
+    pub fn kill_switch(&self) -> Option<&settings_view::KillSwitchDraft> {
+        self.kill_switch.as_ref()
+    }
+
+    // Like app rules, never rebuild a replacement payload from a stale event.
+    fn observe_kill_switch(
+        &mut self,
+        snap: &q2route_core::ipc::StateSnapshot,
+        send: impl FnOnce(Request) -> oneshot::Receiver<Response>,
+    ) {
+        let draft = settings_view::KillSwitchDraft::from_config(&snap.config);
+        let first = self.observed_kill_switch.is_none();
+        let changed = self.observed_kill_switch.as_ref() != Some(&draft);
+        self.observed_kill_switch = Some(draft.clone());
+        if first && self.kill_switch_write.is_none() {
+            self.kill_switch = Some(draft);
+        } else if self.kill_switch_write.is_none() && (changed || self.kill_switch.is_none()) {
+            self.kill_switch_write = Some(AppRuleWrite::Refreshing(send(Request::GetState)));
+        }
+    }
+
+    pub fn write_kill_switch(
+        &mut self,
+        draft: settings_view::KillSwitchDraft,
+        send: impl FnOnce(Request) -> oneshot::Receiver<Response>,
+    ) {
+        if self.kill_switch_ready() {
+            self.kill_switch_write = Some(AppRuleWrite::Saving(send(draft.request())));
+        }
+    }
+
+    fn poll_kill_switch(&mut self, send: impl FnOnce(Request) -> oneshot::Receiver<Response>) {
+        let Some(write) = self.kill_switch_write.as_mut() else {
+            return;
+        };
+        let refreshing = matches!(write, AppRuleWrite::Refreshing(_));
+        let rx = match write {
+            AppRuleWrite::Saving(rx) | AppRuleWrite::Refreshing(rx) => rx,
+        };
+        let result = rx.try_recv();
+        if matches!(result, Err(oneshot::error::TryRecvError::Empty)) {
+            return;
+        }
+        self.kill_switch_write = None;
+        match result {
+            Ok(Response::Ok) if !refreshing => {
+                self.kill_switch_write = Some(AppRuleWrite::Refreshing(send(Request::GetState)));
+            }
+            Ok(Response::State(snap)) if refreshing => {
+                self.kill_switch = Some(settings_view::KillSwitchDraft::from_config(&snap.config));
+            }
+            other => {
+                self.last_error = Some(match other {
+                    Ok(Response::Error(e)) => e,
+                    _ => "Kill switch update was not acknowledged".into(),
+                });
+                self.kill_switch = None;
+            }
+        }
+    }
+
     pub fn app_rules_ready(&self) -> bool {
         self.app_rules.is_some() && self.app_rule_write.is_none()
     }
@@ -176,7 +244,8 @@ pub struct App {
     connections: ConnectionsView,
     log: LogView,
     leak: settings_view::LeakState,
-    backup: settings_view::BackupState,
+    backup: settings_view::SettingsState,
+
     updater: Updater,
     tray: Option<Tray>,
     /// Set by the tray's Exit: the next close request is not turned into hide.
@@ -217,7 +286,8 @@ impl App {
             connections: ConnectionsView::default(),
             log: LogView::default(),
             leak: settings_view::LeakState::default(),
-            backup: settings_view::BackupState::default(),
+            backup: settings_view::SettingsState::default(),
+
             updater: Updater::new(Instant::now()),
             hide_on_start: hidden && tray.is_some(),
             dpi_hooked: false,
@@ -260,6 +330,7 @@ impl eframe::App for App {
     fn logic(&mut self, ctx: &egui::Context, frame: &mut eframe::Frame) {
         self.requests.poll();
         self.requests.poll_app_rules(|r| self.client.send(r));
+        self.requests.poll_kill_switch(|r| self.client.send(r));
         // A started setup closes and relaunches the UI itself (taskkill in
         // PrepareToInstall); exiting here would lose the window if UAC is cancelled.
         let _ = self.updater.poll(ctx, self.settings.check_updates);
@@ -299,7 +370,7 @@ impl eframe::App for App {
                     self.exiting = true;
                     ctx.send_viewport_cmd(egui::ViewportCommand::Close);
                 }
-                TrayAction::Send(r) => self.requests.send(&self.client, r),
+                TrayAction::Send(r) => self.requests.send(&self.client, *r),
             }
         }
         let close = ctx.input(|i| i.viewport().close_requested());
@@ -316,9 +387,13 @@ impl eframe::App for App {
         if let Some(snap) = snap.as_ref().filter(|_| connected) {
             self.requests
                 .observe_app_rules(snap, |r| self.client.send(r));
+            self.requests
+                .observe_kill_switch(snap, |r| self.client.send(r));
         } else {
             self.requests.app_rules = None;
             self.requests.observed_app_rules = None;
+            self.requests.kill_switch = None;
+            self.requests.observed_kill_switch = None;
         }
         // Slimmer nav on narrow windows to leave room for the page.
         let narrow = ui.available_width() < 640.0;
@@ -338,6 +413,39 @@ impl eframe::App for App {
         }
         egui::CentralPanel::default_margins().show(ui, |ui| {
             self.updater.banner(ui);
+            if snap.as_ref().is_some_and(|s| s.kill_switch_active) {
+                egui::Frame::new()
+                    .fill(egui::Color32::from_rgb(150, 25, 25))
+                    .inner_margin(10.0)
+                    .show(ui, |ui| {
+                        ui.visuals_mut().override_text_color = Some(egui::Color32::WHITE);
+                        ui.label(
+                            "Kill switch is blocking the internet because routing is stopped.",
+                        );
+                        ui.horizontal(|ui| {
+                            if ui
+                                .add_enabled(connected, egui::Button::new("Start routing"))
+                                .clicked()
+                            {
+                                self.requests.send(&self.client, Request::Start);
+                            }
+                            if ui
+                                .add_enabled(
+                                    connected && self.requests.kill_switch_ready(),
+                                    egui::Button::new("Turn off kill switch"),
+                                )
+                                .clicked()
+                            {
+                                if let Some(draft) = self.requests.kill_switch().cloned() {
+                                    self.requests.write_kill_switch(draft.disabled(), |r| {
+                                        self.client.send(r)
+                                    });
+                                }
+                            }
+                        });
+                    });
+                ui.add_space(8.0);
+            }
             if !connected {
                 dashboard::service_banner(ui);
             }
@@ -375,15 +483,17 @@ impl eframe::App for App {
                         self.usage
                             .show(ui, snap.as_ref(), &self.client, &mut self.requests)
                     }
-                    Page::Settings => settings_view::show(
-                        ui,
-                        &mut self.settings,
-                        &mut self.requests,
-                        &self.client,
-                        &mut self.leak,
-                        &mut self.backup,
-                        &mut self.updater,
-                    ),
+                    Page::Settings => {
+                        settings_view::show(
+                            ui,
+                            &mut self.settings,
+                            &mut self.requests,
+                            &self.client,
+                            &mut self.leak,
+                            &mut self.backup,
+                            &mut self.updater,
+                        );
+                    }
                     _ => placeholder::show(ui, self.page.label()),
                 });
         });
@@ -399,6 +509,8 @@ mod app_rule_write_tests {
     fn snapshot(rules: Vec<q2route_core::config::AppRule>) -> StateSnapshot {
         StateSnapshot {
             running: false,
+            kill_switch_active: false,
+            kill_switch_skipped_apps: vec![],
             config: Config {
                 app_rules: rules,
                 ..Config::seed()
@@ -409,6 +521,98 @@ mod app_rule_write_tests {
             total_down_bps: 0,
             proxy_servers: vec![],
         }
+    }
+
+    #[test]
+    fn kill_switch_serializes_writes_and_ignores_stale_cache() {
+        let mut req = Requests::default();
+        let old = snapshot(vec![]);
+        req.observe_kill_switch(&old, |_| panic!("initial"));
+        let mut draft = req.kill_switch().unwrap().clone();
+        draft.enabled = true;
+        draft.allow_lan = false;
+        draft.apps.push(r"C:\A.exe".into());
+        let (tx, rx) = oneshot::channel();
+        req.write_kill_switch(draft.clone(), |r| {
+            assert_eq!(r, draft.request());
+            rx
+        });
+        req.write_kill_switch(draft.disabled(), |_| panic!("busy gate"));
+        assert!(!req.kill_switch_ready());
+        tx.send(Response::Ok).unwrap();
+        let (tx, rx) = oneshot::channel();
+        req.poll_kill_switch(|r| {
+            assert_eq!(r, Request::GetState);
+            rx
+        });
+        assert!(!req.kill_switch_ready());
+        let mut fresh = old.clone();
+        fresh.config.settings.kill_switch = true;
+        fresh.config.settings.kill_switch_allow_lan = false;
+        fresh.config.settings.kill_switch_apps = draft.apps.clone();
+        tx.send(Response::State(fresh)).unwrap();
+        req.poll_kill_switch(|_| panic!("no request"));
+        req.observe_kill_switch(&old, |_| panic!("unchanged stale cache"));
+        assert!(req.kill_switch_ready());
+        assert_eq!(req.kill_switch(), Some(&draft));
+        let (_tx, rx) = oneshot::channel();
+        req.write_kill_switch(req.kill_switch().unwrap().disabled(), |r| {
+            assert_eq!(r, draft.disabled().request());
+            rx
+        });
+    }
+
+    #[test]
+    fn changed_kill_switch_event_uses_ordered_read_and_closed_read_recovers() {
+        let mut req = Requests::default();
+        let old = snapshot(vec![]);
+        req.observe_kill_switch(&old, |_| panic!("initial"));
+        let mut changed = old.clone();
+        changed
+            .config
+            .settings
+            .kill_switch_apps
+            .push(r"C:\Other.exe".into());
+        let (tx, rx) = oneshot::channel();
+        req.observe_kill_switch(&changed, |r| {
+            assert_eq!(r, Request::GetState);
+            rx
+        });
+        assert!(!req.kill_switch_ready());
+        assert!(req.kill_switch().unwrap().apps.is_empty());
+        drop(tx);
+        req.poll_kill_switch(|_| panic!("closed read"));
+        assert!(req.kill_switch().is_none());
+        let (tx, rx) = oneshot::channel();
+        req.observe_kill_switch(&changed, |_| rx);
+        tx.send(Response::State(changed.clone())).unwrap();
+        req.poll_kill_switch(|_| panic!("done"));
+        assert!(req.kill_switch_ready());
+        assert_eq!(
+            req.kill_switch().unwrap().apps,
+            changed.config.settings.kill_switch_apps
+        );
+    }
+
+    #[test]
+    fn failed_kill_switch_write_requires_authoritative_recovery() {
+        let mut req = Requests::default();
+        let snap = snapshot(vec![]);
+        req.observe_kill_switch(&snap, |_| panic!("initial"));
+        let (tx, rx) = oneshot::channel();
+        req.write_kill_switch(req.kill_switch().unwrap().disabled(), |_| rx);
+        tx.send(Response::Error("denied".into())).unwrap();
+        req.poll_kill_switch(|_| panic!("no request"));
+        assert!(!req.kill_switch_ready());
+        assert_eq!(req.last_error.as_deref(), Some("denied"));
+        let (tx, rx) = oneshot::channel();
+        req.observe_kill_switch(&snap, |r| {
+            assert_eq!(r, Request::GetState);
+            rx
+        });
+        tx.send(Response::State(snap)).unwrap();
+        req.poll_kill_switch(|_| panic!("no request"));
+        assert!(req.kill_switch_ready());
     }
 
     #[test]

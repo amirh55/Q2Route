@@ -19,6 +19,188 @@ use crate::views::dashboard::{BLOCK, DIRECT};
 use crate::views::log::local_offset_min;
 use crate::views::usage::fmt_bytes;
 
+/// Complete replacement payload, always based on the ordered service read.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct KillSwitchDraft {
+    pub enabled: bool,
+    pub allow_lan: bool,
+    pub apps: Vec<String>,
+}
+
+impl KillSwitchDraft {
+    pub fn from_config(cfg: &Config) -> Self {
+        Self {
+            enabled: cfg.settings.kill_switch,
+            allow_lan: cfg.settings.kill_switch_allow_lan,
+            apps: cfg.settings.kill_switch_apps.clone(),
+        }
+    }
+
+    pub fn request(&self) -> Request {
+        Request::SetKillSwitch {
+            enabled: self.enabled,
+            allow_lan: self.allow_lan,
+            apps: self.apps.clone(),
+        }
+    }
+
+    pub fn disabled(&self) -> Self {
+        Self {
+            enabled: false,
+            ..self.clone()
+        }
+    }
+
+    pub fn add_app(&mut self, app: String) -> Result<(), String> {
+        use super::app_rules::{exact_exe, pattern_key};
+        if !exact_exe(&app) {
+            return Err("Choose a full executable path".into());
+        }
+        if self
+            .apps
+            .iter()
+            .any(|p| pattern_key(p) == pattern_key(&app))
+        {
+            return Err("Allowed app already exists".into());
+        }
+        self.apps.push(app);
+        Ok(())
+    }
+}
+
+fn allowed_app_warning(path: &str) -> String {
+    format!("Allowed app not found: {path}")
+}
+
+#[derive(Default)]
+pub struct KillSwitchView {
+    picking: Option<super::groups::ProcPicker>,
+    message: Option<String>,
+}
+
+impl KillSwitchView {
+    pub fn show(&mut self, ui: &mut egui::Ui, client: &Client, req: &mut Requests) {
+        ui.add_space(16.0);
+        ui.heading("Kill switch");
+        ui.label("Blocks the internet whenever Q2Route is not routing (stopped, crashed or starting up), so nothing goes out with your real IP.");
+        if let Some(snapshot) = client.latest() {
+            for path in &snapshot.kill_switch_skipped_apps {
+                ui.colored_label(ui.visuals().warn_fg_color, allowed_app_warning(path));
+            }
+        }
+        let ready = client.connected() && req.kill_switch_ready();
+        let Some(mut draft) = req.kill_switch().cloned() else {
+            ui.weak("Waiting for service state…");
+            return;
+        };
+        let mut changed = false;
+        ui.add_enabled_ui(ready, |ui| {
+            changed |= ui
+                .checkbox(&mut draft.enabled, "Enable kill switch")
+                .changed();
+            changed |= ui
+                .checkbox(&mut draft.allow_lan, "Allow local network")
+                .changed();
+            ui.label("Allowed apps (can access the internet while blocked):");
+            let mut app = None;
+            ui.horizontal(|ui| {
+                if ui.button("Add running process…").clicked() {
+                    self.picking = Some(super::groups::ProcPicker::new(client));
+                }
+                if ui.button("Add exe…").clicked() {
+                    app = file_dialog::pick_exe().map(|p| p.to_string_lossy().into_owned());
+                }
+            });
+            if let Some(picker) = self.picking.as_mut() {
+                let (close, picked) = picker.show(ui, true);
+                if picked.is_some() || close {
+                    app = picked;
+                    self.picking = None;
+                }
+            }
+            if let Some(app) = app {
+                match draft.add_app(app) {
+                    Ok(()) => {
+                        changed = true;
+                        self.message = None;
+                    }
+                    Err(e) => self.message = Some(e),
+                }
+            }
+            let mut remove = None;
+            for (i, app) in draft.apps.iter().enumerate() {
+                ui.push_id(("kill_switch_app", i), |ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(app);
+                        if ui.button("Remove").clicked() {
+                            remove = Some(i);
+                        }
+                    });
+                });
+            }
+            if let Some(i) = remove {
+                draft.apps.remove(i);
+                changed = true;
+            }
+        });
+        if changed {
+            req.write_kill_switch(draft, |r| client.send(r));
+        }
+        if !ready {
+            ui.weak("Waiting for service state…");
+        }
+        if let Some(message) = &self.message {
+            ui.colored_label(ui.visuals().error_fg_color, message);
+        }
+    }
+}
+
+#[cfg(test)]
+mod kill_switch_tests {
+    use super::*;
+
+    #[test]
+    fn missing_allowed_app_warning_preserves_exact_path() {
+        assert_eq!(
+            allowed_app_warning(r"C:\Missing\proxy.exe"),
+            r"Allowed app not found: C:\Missing\proxy.exe"
+        );
+    }
+
+    #[test]
+    fn allowed_apps_require_exact_exe_and_reject_normalized_duplicates() {
+        let mut draft = KillSwitchDraft {
+            enabled: true,
+            allow_lan: false,
+            apps: vec![],
+        };
+        assert!(draft.add_app(r"C:\Apps\One.exe".into()).is_ok());
+        assert!(draft.add_app("c:/apps/ONE.exe".into()).is_err());
+        for invalid in ["one.exe", r"C:\Apps\", r"C:\Apps\*.exe"] {
+            assert!(draft.add_app(invalid.into()).is_err());
+        }
+        assert_eq!(draft.apps, vec![r"C:\Apps\One.exe"]);
+    }
+
+    #[test]
+    fn disabling_preserves_lan_and_app_exceptions() {
+        let draft = KillSwitchDraft {
+            enabled: true,
+            allow_lan: false,
+            apps: vec![r"C:\A.exe".into()],
+        };
+        assert_eq!(
+            draft.disabled().request(),
+            Request::SetKillSwitch {
+                enabled: false,
+                allow_lan: false,
+                apps: draft.apps.clone(),
+            }
+        );
+        assert!(draft.enabled);
+    }
+}
+
 /// Import files bigger than this are refused before parsing.
 pub const MAX_IMPORT_BYTES: u64 = 1024 * 1024;
 
@@ -29,9 +211,10 @@ pub struct LeakState {
     verdict: Option<Verdict>,
 }
 
-/// Geo data and backup state kept by the app.
+/// Settings-page state kept by the app, including geo data, backup and kill switch.
 #[derive(Default)]
-pub struct BackupState {
+pub struct SettingsState {
+    kill_switch: KillSwitchView,
     geo: Option<GeoStatus>,
     geo_rx: Option<oneshot::Receiver<Response>>,
     /// The pending request is an `UpdateGeo` (not a plain status read).
@@ -121,7 +304,7 @@ pub fn show(
     req: &mut Requests,
     client: &Client,
     leak: &mut LeakState,
-    backup: &mut BackupState,
+    backup: &mut SettingsState,
     updater: &mut Updater,
 ) {
     ui.heading("Settings");
@@ -146,6 +329,8 @@ pub fn show(
         }
     }
     appearance_section(ui, s, req);
+    backup.kill_switch.show(ui, client, req);
+
     geo_section(ui, client, req, backup);
     backup_section(ui, client, backup);
     updates_section(ui, s, req, updater);
@@ -180,7 +365,7 @@ fn appearance_section(ui: &mut egui::Ui, s: &mut UiSettings, req: &mut Requests)
     }
 }
 
-fn geo_section(ui: &mut egui::Ui, client: &Client, req: &mut Requests, b: &mut BackupState) {
+fn geo_section(ui: &mut egui::Ui, client: &Client, req: &mut Requests, b: &mut SettingsState) {
     // The page was just opened (it is drawn every frame while it is open).
     let fresh = b
         .last_shown
@@ -241,7 +426,7 @@ fn geo_section(ui: &mut egui::Ui, client: &Client, req: &mut Requests, b: &mut B
     }
 }
 
-fn backup_section(ui: &mut egui::Ui, client: &Client, b: &mut BackupState) {
+fn backup_section(ui: &mut egui::Ui, client: &Client, b: &mut SettingsState) {
     if let Some(rx) = b.import_rx.as_mut() {
         let done = match rx.try_recv() {
             Ok(Response::Error(e)) => {

@@ -111,7 +111,7 @@ begin
     ExtractTemporaryFile('q2route-service.exe');
     ExtractTemporaryFile('WinDivert.dll');
     Tmp := ExpandConstant('{tmp}\q2route-service.exe');
-    if not Exec(Tmp, 'uninstall', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then begin
+    if not Exec(Tmp, 'uninstall --keep-kill-switch', '', SW_HIDE, ewWaitUntilTerminated, Code) or (Code <> 0) then begin
       Result := 'Could not remove the existing Q2Route service (exit code ' + IntToStr(Code) + ').';
       Exit;
     end;

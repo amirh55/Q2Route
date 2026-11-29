@@ -162,7 +162,10 @@ close_to_tray = true
         assert!(s.check_updates);
         let empty: UiSettings = toml::from_str("").unwrap();
         assert_eq!(empty, UiSettings::default());
-        assert!(empty.close_to_tray, "the window's X hides to the tray by default");
+        assert!(
+            empty.close_to_tray,
+            "the window's X hides to the tray by default"
+        );
     }
 
     #[test]

@@ -68,6 +68,11 @@ pub enum Request {
     SetProxyIpv6 {
         enabled: bool,
     },
+    SetKillSwitch {
+        enabled: bool,
+        allow_lan: bool,
+        apps: Vec<String>,
+    },
     GetUsage,
     SetDataUsage {
         enabled: bool,
@@ -94,6 +99,12 @@ pub struct GroupStats {
 #[derive(Serialize, Deserialize, Clone, Debug, PartialEq)]
 pub struct StateSnapshot {
     pub running: bool,
+    /// Kill-switch blocking is currently effective (not merely configured).
+    #[serde(default)]
+    pub kill_switch_active: bool,
+    /// Allowed executable paths the backend could not resolve.
+    #[serde(default)]
+    pub kill_switch_skipped_apps: Vec<String>,
     pub config: Config,
     pub groups: HashMap<GroupId, GroupStats>,
     pub proxy_up: HashMap<ProfileId, bool>,

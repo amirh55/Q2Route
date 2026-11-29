@@ -639,6 +639,8 @@ mod tests {
         async fn state(&self) -> Option<StateSnapshot> {
             self.running.map(|running| StateSnapshot {
                 running,
+                kill_switch_active: false,
+                kill_switch_skipped_apps: vec![],
                 config: Config::seed(),
                 groups: HashMap::new(),
                 proxy_up: HashMap::new(),

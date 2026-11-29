@@ -75,7 +75,7 @@ fn init_logging(console: bool) -> Option<WorkerGuard> {
 /// Runs the engine and the pipe server until `stop` fires. Routing is
 /// resumed iff it was running at the last shutdown.
 async fn serve(stop: CancellationToken) -> Result<()> {
-    let engine = Arc::new(Engine::new(config_path())?);
+    let engine = Arc::new(Engine::new_native(config_path())?);
     if engine.last_running() {
         if let Err(e) = engine.start().await {
             tracing::error!("cannot start routing: {e}");
@@ -276,6 +276,7 @@ fn install() -> Result<()> {
         name: SERVICE_NAME.into(),
         display_name: SERVICE_NAME.into(),
         service_type: SERVICE_TYPE,
+        // AutoStart is required by the Q2Route WFP kill-switch provider at BFE startup.
         start_type: ServiceStartType::AutoStart,
         error_control: ServiceErrorControl::Normal,
         executable_path: exe.clone(),
@@ -293,7 +294,14 @@ fn install() -> Result<()> {
     Ok(())
 }
 
-fn uninstall() -> Result<()> {
+fn uninstall_policy(keep: bool, remove: impl FnOnce() -> Result<()>) -> Result<()> {
+    if !keep {
+        remove()?;
+    }
+    Ok(())
+}
+
+fn uninstall(keep_kill_switch: bool) -> Result<()> {
     let mgr = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)?;
     let svc = mgr.open_service(
         SERVICE_NAME,
@@ -308,21 +316,59 @@ fn uninstall() -> Result<()> {
             std::thread::sleep(Duration::from_millis(250));
         }
     }
+    // Revoke all owned policy only after the service is quiescent, so it
+    // cannot reinstall filters concurrently during uninstall.
+    if svc.query_status()?.current_state != ServiceState::Stopped {
+        return Err("service did not stop; kill switch policy left intact".into());
+    }
+    uninstall_policy(keep_kill_switch, clear_kill_switch)?;
     svc.delete()?;
     println!("service {SERVICE_NAME} removed");
     remove_firewall_rule();
     Ok(())
 }
 
-const USAGE: &str = "usage: q2route-service <install | uninstall | run | console>";
+#[derive(Debug, PartialEq, Eq)]
+enum Command {
+    Install,
+    Uninstall,
+    UninstallKeepKillSwitch,
+    Run,
+    Console,
+    KillSwitchOff,
+}
+
+fn parse_command(args: &[&str]) -> Option<Command> {
+    match args {
+        ["install"] => Some(Command::Install),
+        ["uninstall"] => Some(Command::Uninstall),
+        ["uninstall", "--keep-kill-switch"] => Some(Command::UninstallKeepKillSwitch),
+        ["run"] => Some(Command::Run),
+        ["console"] => Some(Command::Console),
+        ["killswitch", "off"] => Some(Command::KillSwitchOff),
+        _ => None,
+    }
+}
+
+/// Emergency recovery never loads configuration or contacts the service.
+fn clear_kill_switch() -> Result<()> {
+    use q2route_service::kill_switch::{NativeWfp, Wfp};
+    NativeWfp.remove_all()
+}
+
+const USAGE: &str = "usage: q2route-service <install | uninstall [--keep-kill-switch] | run | console | killswitch off>";
 
 fn main() {
     let cmd = std::env::args().nth(1).unwrap_or_default();
-    let r = match cmd.as_str() {
-        "install" => install(),
-        "uninstall" => uninstall(),
-        "console" => console(),
-        "run" => {
+    let args: Vec<String> = std::env::args().skip(1).collect();
+    let refs: Vec<&str> = args.iter().map(String::as_str).collect();
+    let r = match parse_command(&refs) {
+        Some(Command::Install) => install(),
+        Some(Command::Uninstall) => uninstall(false),
+        Some(Command::UninstallKeepKillSwitch) => uninstall(true),
+        Some(Command::Console) => console(),
+        Some(Command::KillSwitchOff) => clear_kill_switch(),
+        Some(Command::Run) => {
             let _guard = init_logging(false);
             service_dispatcher::start(SERVICE_NAME, ffi_service_main).map_err(Into::into)
         }
@@ -341,6 +387,54 @@ fn main() {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn emergency_cleanup_parsing_is_exact_and_standalone() {
+        assert_eq!(
+            parse_command(&["killswitch", "off"]),
+            Some(Command::KillSwitchOff)
+        );
+        for args in [
+            vec!["killswitch"],
+            vec!["killswitch", "on"],
+            vec!["killswitch", "off", "extra"],
+            vec!["run", "extra"],
+        ] {
+            assert_eq!(parse_command(&args), None);
+        }
+        assert_eq!(parse_command(&["uninstall"]), Some(Command::Uninstall));
+    }
+
+    #[test]
+    fn uninstall_update_preserves_policy_and_parsing_is_exact() {
+        assert_eq!(parse_command(&["uninstall"]), Some(Command::Uninstall));
+        assert_eq!(
+            parse_command(&["uninstall", "--keep-kill-switch"]),
+            Some(Command::UninstallKeepKillSwitch)
+        );
+        for args in [
+            vec!["uninstall", "--keep"],
+            vec!["uninstall", "extra"],
+            vec!["uninstall", "--keep-kill-switch", "extra"],
+            vec!["install", "--keep-kill-switch"],
+        ] {
+            assert_eq!(parse_command(&args), None);
+        }
+        let calls = std::cell::Cell::new(0);
+        uninstall_policy(true, || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 0);
+        uninstall_policy(false, || {
+            calls.set(calls.get() + 1);
+            Ok(())
+        })
+        .unwrap();
+        assert_eq!(calls.get(), 1);
+        assert!(uninstall_policy(false, || Err("cleanup failed".into())).is_err());
+    }
 
     #[test]
     fn firewall_add_command() {
