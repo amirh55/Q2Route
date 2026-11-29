@@ -87,6 +87,10 @@ pub enum Request {
     UpdateGeo,
     /// Replaces the whole config (all or nothing; backup kept as `.bak`).
     ImportConfig(Config),
+    /// Plaintext credentials are returned only for an explicit backup request.
+    ExportConfig {
+        include_passwords: bool,
+    },
     /// Tests which route a domain, URL, or IP would take and measures connect latency.
     TestDomain {
         target: String,
@@ -130,6 +134,7 @@ pub enum Response {
     State(StateSnapshot),
     ProxyTest(ProxyTestResult),
     Error(String),
+    ConfigText(String),
     Connections(Vec<ConnInfo>),
     Processes(Vec<ProcEntry>),
     Usage(UsageReport),

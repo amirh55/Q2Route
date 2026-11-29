@@ -17,6 +17,10 @@ fn profile(kind: ProxyKind, port: u16, auth: Option<(&str, &str)>) -> ProxyProfi
         port,
         username: auth.map(|a| a.0.to_string()),
         password: auth.map(|a| a.1.to_string()),
+        password_enc: None,
+        has_password: auth.is_some(),
+        password_unreadable: false,
+        clear_password: false,
     }
 }
 
