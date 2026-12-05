@@ -558,10 +558,11 @@ async fn relay_flow(
     let group = group_of(&info);
     // One line per relayed flow: the decision plus how it turned out.
     let what = describe(&Decision::Final(route.clone(), info.clone()));
-    let exe = exe_name(
-        &ctx.tree.read().unwrap_or_else(|e| e.into_inner()),
-        orig.pid,
-    );
+    let ConnLabels {
+        exe,
+        exe_path,
+        reason,
+    } = conn_labels(&ctx.tree, orig.pid, &info.reason);
     let bytes = Arc::new(ConnBytes::default());
     let _conn = ConnGuard {
         log: &ctx.conns,
@@ -570,22 +571,13 @@ async fn relay_flow(
                 proto: Protocol::Tcp,
                 pid: orig.pid,
                 exe: exe.clone(),
-                exe_path: ctx
-                    .tree
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(orig.pid)
-                    .map(|p| p.exe.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                exe_path,
                 local: peer,
                 dst: orig.dst,
                 domain: (!domain.is_empty()).then(|| domain.clone()),
                 route: route.clone(),
                 group_id: info.group_id.clone(),
-                reason: reason_text(
-                    &info.reason,
-                    &ctx.tree.read().unwrap_or_else(|e| e.into_inner()),
-                ),
+                reason,
             },
             Some(bytes.clone()),
         ),
@@ -896,10 +888,11 @@ async fn handle_dns(mut client: TcpStream, peer: SocketAddr, orig: &OriginalDst,
     let (route, info) = dns_route(ctx, orig.pid, &name);
     let group = group_of(&info);
     let what = describe(&Decision::Final(route.clone(), info.clone()));
-    let (exe, reason) = {
-        let tree = ctx.tree.read().unwrap_or_else(|e| e.into_inner());
-        (exe_name(&tree, orig.pid), reason_text(&info.reason, &tree))
-    };
+    let ConnLabels {
+        exe,
+        exe_path,
+        reason,
+    } = conn_labels(&ctx.tree, orig.pid, &info.reason);
     let bytes = Arc::new(ConnBytes::default());
     let _conn = ConnGuard {
         log: &ctx.conns,
@@ -908,13 +901,7 @@ async fn handle_dns(mut client: TcpStream, peer: SocketAddr, orig: &OriginalDst,
                 proto: Protocol::Tcp,
                 pid: orig.pid,
                 exe: exe.clone(),
-                exe_path: ctx
-                    .tree
-                    .read()
-                    .unwrap_or_else(|e| e.into_inner())
-                    .get(orig.pid)
-                    .map(|p| p.exe.to_string_lossy().into_owned())
-                    .unwrap_or_default(),
+                exe_path,
                 local: peer,
                 dst: orig.dst,
                 domain: Some(name.clone()),
@@ -1079,6 +1066,33 @@ pub(crate) fn exe_name(tree: &ProcessTree, pid: u32) -> String {
     tree.get(pid)
         .and_then(|p| p.exe.file_name())
         .map_or_else(|| "?".into(), |n| n.to_string_lossy().into_owned())
+}
+
+/// What a connection row shows about its process.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) struct ConnLabels {
+    pub exe: String,
+    pub exe_path: String,
+    pub reason: String,
+}
+
+/// Reads the process tree under ONE read guard, released before returning.
+///
+/// Never take `tree.read()` twice in one statement (or while holding a
+/// guard): std's RwLock is writer-preferring, so a second read on the same
+/// thread blocks behind a writer queued in between (the packet loop adding a
+/// new process), and that writer waits for the first read forever. Every
+/// later reader then queues too, freezing routing and the pipe (0.7.0 bug).
+pub(crate) fn conn_labels(tree: &RwLock<ProcessTree>, pid: u32, why: &MatchReason) -> ConnLabels {
+    let tree = tree.read().unwrap_or_else(|e| e.into_inner());
+    ConnLabels {
+        exe: exe_name(&tree, pid),
+        exe_path: tree
+            .get(pid)
+            .map(|p| p.exe.to_string_lossy().into_owned())
+            .unwrap_or_default(),
+        reason: reason_text(why, &tree),
+    }
 }
 
 /// Removes a `(family, port)` from `own_ports` when the direct upstream is
@@ -1268,6 +1282,81 @@ mod tests {
         });
         assert_eq!(exe_name(&t, 5), "steamwebhelper.exe");
         assert_eq!(exe_name(&t, 6), "?");
+    }
+
+    #[test]
+    fn conn_labels_reads_exe_path_and_reason() {
+        let tree = RwLock::new(ProcessTree::default());
+        tree.write()
+            .unwrap()
+            .insert(q2route_core::process_tree::ProcInfo {
+                pid: 5,
+                parent: 0,
+                exe: r"C:\Apps\target.exe".into(),
+                start_time: 1,
+            });
+        let why = MatchReason::CatchAll;
+        let want = reason_text(&why, &tree.read().unwrap());
+        assert_eq!(
+            conn_labels(&tree, 5, &why),
+            ConnLabels {
+                exe: "target.exe".into(),
+                exe_path: r"C:\Apps\target.exe".into(),
+                reason: want.clone(),
+            }
+        );
+        let unknown = conn_labels(&tree, 6, &why);
+        assert_eq!((unknown.exe.as_str(), unknown.exe_path.as_str()), ("?", ""));
+    }
+
+    /// Runs `read` in a loop while another thread keeps taking the write
+    /// lock (the packet loop adding processes). True if the readers finish;
+    /// false if they hang (deadlock).
+    fn survives_writer(read: fn(&RwLock<ProcessTree>)) -> bool {
+        use std::sync::atomic::AtomicBool;
+        let tree = Arc::new(RwLock::new(ProcessTree::default()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let writer = {
+            let (tree, stop) = (tree.clone(), stop.clone());
+            std::thread::spawn(move || {
+                let mut pid = 10;
+                while !stop.load(Ordering::Relaxed) {
+                    pid += 1;
+                    tree.write()
+                        .unwrap()
+                        .insert(q2route_core::process_tree::ProcInfo {
+                            pid,
+                            parent: 0,
+                            exe: r"C:\Apps\new.exe".into(),
+                            start_time: 1,
+                        });
+                }
+            })
+        };
+        let (done, wait) = std::sync::mpsc::channel();
+        for _ in 0..4 {
+            let (tree, done) = (tree.clone(), done.clone());
+            std::thread::spawn(move || {
+                for _ in 0..20_000 {
+                    read(&tree);
+                }
+                let _ = done.send(());
+            });
+        }
+        let ok = (0..4).all(|_| wait.recv_timeout(Duration::from_secs(20)).is_ok());
+        stop.store(true, Ordering::Relaxed);
+        if ok {
+            writer.join().unwrap();
+        }
+        // On a deadlock the stuck threads are leaked; the test fails anyway.
+        ok
+    }
+
+    #[test]
+    fn conn_labels_never_deadlocks_against_a_queued_writer() {
+        assert!(survives_writer(|t| {
+            let _ = conn_labels(t, 11, &MatchReason::CatchAll);
+        }));
     }
 
     #[test]
