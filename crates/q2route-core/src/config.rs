@@ -43,6 +43,8 @@ pub enum ConfigError {
     Serialize(#[from] toml::ser::Error),
     #[error("invalid config: {0}")]
     Invalid(String),
+    #[error("secret codec error")]
+    Codec,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -411,7 +413,11 @@ impl Config {
 
     /// Non-secret persistence only. Plaintext secrets require an explicit codec.
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
-        Self::load_with(path, &NoSecretCodec)
+        let config = Self::load_with(path, &NoSecretCodec)?;
+        if config.needs_secret_migration() {
+            return Err(ConfigError::Codec);
+        }
+        Ok(config)
     }
 
     /// Loads protected secrets; unreadable blobs are retained, never discarded.
@@ -420,15 +426,6 @@ impl Config {
         match std::fs::read_to_string(path) {
             Ok(s) => {
                 let (mut c, migrated) = Config::parse_migrated(&s)?;
-                // Fail closed for legacy secrets when no usable codec is supplied.
-                // Check before any automatic seed-migration write.
-                for p in &c.proxies {
-                    if let Some(plain) = &p.password {
-                        codec
-                            .seal(plain)
-                            .map_err(|_| ConfigError::Invalid("secret sealing failed".into()))?;
-                    }
-                }
                 c.open_secrets(codec);
                 if migrated {
                     c.save_with(path, codec)?;
@@ -491,6 +488,12 @@ impl Config {
     /// Explicit backup serialization, not a persistence API. Call `redacted`
     /// first unless the user explicitly requested passwords in their backup.
     pub fn to_string(&self) -> Result<String, ConfigError> {
+        let value = self.serializable_value()?;
+        Ok(toml::to_string_pretty(&value)?)
+    }
+
+    /// Runtime-only IPC fields are never part of a backup or disk document.
+    fn serializable_value(&self) -> Result<toml::Value, ConfigError> {
         let mut value = toml::Value::try_from(self)?;
         if let Some(proxies) = value.get_mut("proxies").and_then(toml::Value::as_array_mut) {
             for proxy in proxies {
@@ -501,7 +504,7 @@ impl Config {
                 }
             }
         }
-        Ok(toml::to_string_pretty(&value)?)
+        Ok(value)
     }
 
     fn parse_migrated(s: &str) -> Result<(Config, bool), ConfigError> {
@@ -603,11 +606,7 @@ impl Config {
         let mut disk = self.clone();
         for p in &mut disk.proxies {
             if let Some(plain) = p.password.take() {
-                p.password_enc = Some(
-                    codec
-                        .seal(&plain)
-                        .map_err(|_| ConfigError::Invalid("secret sealing failed".into()))?,
-                );
+                p.password_enc = Some(codec.seal(&plain).map_err(|_| ConfigError::Codec)?);
             }
             if let Some(sealed) = &p.password_enc {
                 if !codec.validate_sealed(sealed) {
@@ -617,19 +616,7 @@ impl Config {
                 }
             }
         }
-        // Config/ProxyProfile serialize runtime status for IPC. Convert the disk
-        // document separately so those fields can never become persisted state.
-        let mut disk = toml::Value::try_from(&disk)?;
-        if let Some(proxies) = disk.get_mut("proxies").and_then(toml::Value::as_array_mut) {
-            for proxy in proxies {
-                if let Some(table) = proxy.as_table_mut() {
-                    table.remove("has_password");
-                    table.remove("password_unreadable");
-                    table.remove("clear_password");
-                }
-            }
-        }
-        let text = toml::to_string_pretty(&disk)?;
+        let text = disk.to_string()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
