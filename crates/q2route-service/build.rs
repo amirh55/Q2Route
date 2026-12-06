@@ -21,6 +21,14 @@ fn main() {
     println!("cargo:rustc-link-search=native={}", vendor.display());
     println!("cargo:rustc-link-lib=dylib=WinDivert");
 
+    // App icon (Task Manager, Services, Explorer); see scripts/make-icons.py.
+    let res = manifest_dir.join("../../assets/branding/q2route.res");
+    println!("cargo:rerun-if-changed={}", res.display());
+    if env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc") {
+        assert!(res.exists(), "missing {}", res.display());
+        println!("cargo:rustc-link-arg-bins={}", res.display());
+    }
+
     // OUT_DIR = target/<profile>/build/<pkg>-<hash>/out
     let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
     let profile_dir = out_dir
