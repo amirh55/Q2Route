@@ -9,6 +9,31 @@ use q2route_service::engine::Engine;
 use q2route_service::ipc_server::Control;
 use std::sync::Arc;
 
+#[tokio::test]
+async fn export_reports_unreadable_passwords_from_exported_config() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut cfg = Config::seed();
+    cfg.proxies[0].password_enc = Some("fake:unreadable".into());
+    cfg.save_with(&path, &FakeCodec).unwrap();
+    let engine = test_engine(path).unwrap();
+    let response = engine
+        .handle(Request::ExportConfig {
+            include_passwords: true,
+        })
+        .await;
+    let Response::ConfigExport {
+        text,
+        unreadable_passwords,
+    } = response
+    else {
+        panic!("expected export omission metadata");
+    };
+    assert_eq!(unreadable_passwords, 1);
+    assert!(!text.contains("fake:unreadable"));
+    assert!(Config::parse(&text).unwrap().proxies[0].password.is_none());
+}
+
 struct FakeCodec;
 impl q2route_core::config::SecretCodec for FakeCodec {
     fn seal(&self, plain: &str) -> Result<String, String> {

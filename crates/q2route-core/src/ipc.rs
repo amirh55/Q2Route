@@ -135,6 +135,10 @@ pub enum Response {
     ProxyTest(ProxyTestResult),
     Error(String),
     ConfigText(String),
+    ConfigExport {
+        text: String,
+        unreadable_passwords: usize,
+    },
     Connections(Vec<ConnInfo>),
     Processes(Vec<ProcEntry>),
     Usage(UsageReport),

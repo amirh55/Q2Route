@@ -994,10 +994,19 @@ impl Inner {
                 } else {
                     self.relay().cfg.load().redacted()
                 };
+                let unreadable_passwords = if include_passwords {
+                    cfg.proxies.iter().filter(|p| p.password_unreadable).count()
+                } else {
+                    0
+                };
                 for p in &mut cfg.proxies {
                     p.password_enc = None;
                 }
                 match cfg.to_string() {
+                    Ok(text) if unreadable_passwords > 0 => Response::ConfigExport {
+                        text,
+                        unreadable_passwords,
+                    },
                     Ok(text) => Response::ConfigText(text),
                     Err(e) => Response::Error(e.to_string()),
                 }
