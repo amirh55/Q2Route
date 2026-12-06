@@ -507,7 +507,9 @@ impl Config {
         Ok(value)
     }
 
-    fn parse_migrated(s: &str) -> Result<(Config, bool), ConfigError> {
+    /// Parse and validate without writing, reporting whether seed migration changed it.
+    /// Service startup uses this to make persistence retries best effort.
+    pub fn parse_migrated(s: &str) -> Result<(Config, bool), ConfigError> {
         let mut c: Config = toml::from_str(s)?;
         // Migrate first: it drops entries older versions accepted
         // and validation now rejects.

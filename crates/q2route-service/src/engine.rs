@@ -290,34 +290,75 @@ impl Engine {
     }
 }
 
-/// All service reads use the codec, including old backups. Migrate before
-/// publishing a config or installing native state; save_with is atomic.
+/// All service reads use the codec, including old backups. Once the primary
+/// loads, migration and cleanup must not prevent IPC recovery from starting.
 fn load_protected(path: &std::path::Path, codec: &dyn SecretCodec) -> Result<Config> {
-    let cfg = Config::load_with(path, codec)?;
+    let (cfg, migrated) = load_for_migration(path, codec, true)?;
     warn_unreadable(&cfg);
-    if cfg.needs_secret_migration() {
-        cfg.save_with(path, codec)?;
-    }
     let mut backup = path.as_os_str().to_os_string();
     backup.push(".bak");
     let backup = PathBuf::from(backup);
-    if backup.try_exists()? {
-        match Config::load_with(&backup, codec) {
-            Ok(old) => {
+    // save_with appends .tmp to each destination. Clean crash leftovers before
+    // retrying migration, including when that migration will fail again.
+    for destination in [path, backup.as_path()] {
+        let mut temp = destination.as_os_str().to_os_string();
+        temp.push(".tmp");
+        if let Err(error) = std::fs::remove_file(PathBuf::from(temp)) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("Config temp cleanup failed; will retry next startup");
+            }
+        }
+    }
+    if (migrated || cfg.needs_secret_migration()) && cfg.save_with(path, codec).is_err() {
+        tracing::warn!("Config primary migration failed; keeping loaded config and retrying later");
+    }
+    match backup.try_exists() {
+        Ok(true) => match load_for_migration(&backup, codec, false) {
+            Ok((old, migrated)) => {
                 warn_unreadable(&old);
-                if old.needs_secret_migration() {
-                    old.save_with(&backup, codec)?;
+                if (migrated || old.needs_secret_migration())
+                    && old.save_with(&backup, codec).is_err()
+                {
+                    tracing::warn!("Config backup migration failed; retaining backup for retry");
                 }
             }
             Err(ConfigError::Parse(_) | ConfigError::Invalid(_)) => {
-                // Invalid legacy backups can still contain plaintext. Do not
-                // retain them or let them disable a valid primary config.
-                std::fs::remove_file(&backup)?;
+                // Only genuinely malformed backups are disposable. Codec and
+                // I/O failures may be transient and must preserve the backup.
+                if std::fs::remove_file(&backup).is_err() {
+                    tracing::warn!("Config backup removal failed; retaining backup for retry");
+                }
             }
-            Err(error) => return Err(error.into()),
+            Err(_) => {
+                tracing::warn!("Config backup load failed; retaining backup for retry");
+            }
+        },
+        Ok(false) => {}
+        Err(_) => {
+            tracing::warn!("Config backup existence check failed; will retry next startup");
         }
     }
     Ok(cfg)
+}
+
+/// Read existing files without Config::load_with's automatic seed-migration
+/// write: persistence failures after parsing are handled by load_protected.
+fn load_for_migration(
+    path: &std::path::Path,
+    codec: &dyn SecretCodec,
+    seed_missing: bool,
+) -> std::result::Result<(Config, bool), ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let (mut cfg, migrated) = Config::parse_migrated(&text)?;
+            cfg.open_secrets(codec);
+            Ok((cfg, migrated))
+        }
+        Err(error) if seed_missing && error.kind() == std::io::ErrorKind::NotFound => {
+            Config::load_with(path, codec).map(|cfg| (cfg, false))
+        }
+        Err(error) => Err(error.into()),
+    }
 }
 
 fn warn_unreadable(cfg: &Config) {

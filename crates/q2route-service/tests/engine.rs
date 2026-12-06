@@ -153,6 +153,207 @@ async fn new_proxy_runtime_flags_are_derived_not_client_supplied() {
     assert!(!proxy.password_unreadable);
 }
 
+#[derive(Clone, Default)]
+struct StartupLogs(Arc<std::sync::Mutex<Vec<u8>>>);
+
+impl std::io::Write for StartupLogs {
+    fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+        self.0.lock().unwrap().extend_from_slice(bytes);
+        Ok(bytes.len())
+    }
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+impl StartupLogs {
+    fn subscribe(&self) -> tracing::subscriber::DefaultGuard {
+        let writer = self.clone();
+        tracing::subscriber::set_default(
+            tracing_subscriber::fmt()
+                .without_time()
+                .with_ansi(false)
+                .with_max_level(tracing::Level::WARN)
+                .with_writer(move || writer.clone())
+                .finish(),
+        )
+    }
+
+    fn assert_warning(&self, operation: &str, secrets: &[&str]) {
+        let logs = String::from_utf8(self.0.lock().unwrap().clone()).unwrap();
+        assert!(logs.contains("WARN"), "missing WARN: {logs}");
+        assert!(logs.contains(operation), "missing operation: {logs}");
+        for secret in secrets {
+            assert!(!logs.contains(secret), "warning must not disclose secrets");
+        }
+    }
+}
+
+struct FailingSealCodec;
+impl SecretCodec for FailingSealCodec {
+    fn seal(&self, _: &str) -> Result<String, String> {
+        Err("transient seal failure with fake-sensitive-detail".into())
+    }
+    fn open(&self, sealed: &str) -> Result<String, String> {
+        FakeCodec.open(sealed)
+    }
+    fn validate_sealed(&self, sealed: &str) -> bool {
+        FakeCodec.validate_sealed(sealed)
+    }
+}
+
+#[test]
+fn startup_primary_migration_failure_keeps_loaded_config_and_warns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut cfg = Config::seed();
+    cfg.proxies[0].password = Some("primary-migration-fake-secret".into());
+    let plain = cfg.to_string().unwrap();
+    std::fs::write(&path, &plain).unwrap();
+    let logs = StartupLogs::default();
+    let _subscriber = logs.subscribe();
+    let engine = Engine::with_codec(path.clone(), Arc::new(FailingSealCodec))
+        .expect("a loaded primary must survive migration failure");
+    assert!(engine.snapshot().config.proxies[0].has_password);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), plain);
+    logs.assert_warning(
+        "primary migration",
+        &["primary-migration-fake-secret", "fake-sensitive-detail"],
+    );
+    drop(engine);
+    test_engine(path.clone()).expect("next startup retries migration");
+    assert!(!std::fs::read_to_string(path)
+        .unwrap()
+        .contains("primary-migration-fake-secret"));
+}
+
+#[test]
+fn startup_old_seed_migration_save_failure_keeps_loaded_config_and_warns() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let mut cfg = Config::seed();
+    cfg.seed_version = 0;
+    let plain = cfg.to_string().unwrap();
+    std::fs::write(&path, &plain).unwrap();
+    let locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(1)
+        .open(&path)
+        .unwrap();
+    let logs = StartupLogs::default();
+    let _subscriber = logs.subscribe();
+    let engine = test_engine(path.clone()).expect("old seed save failure must not block startup");
+    assert_eq!(
+        engine.snapshot().config.seed_version,
+        Config::seed().seed_version
+    );
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), plain);
+    logs.assert_warning("primary migration", &[]);
+    drop(locked);
+    test_engine(path.clone()).expect("next startup retries seed migration");
+    assert_eq!(stored(&path).seed_version, Config::seed().seed_version);
+}
+
+#[test]
+fn startup_transient_backup_sealing_failure_preserves_backup_and_warns() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let backup = dir.path().join("config.toml.bak");
+    let mut cfg = Config::seed();
+    cfg.save_with(&path, &FakeCodec).unwrap();
+    cfg.proxies[0].password = Some("backup-migration-fake-secret".into());
+    let plain = cfg.to_string().unwrap();
+    std::fs::write(&backup, &plain).unwrap();
+    let logs = StartupLogs::default();
+    let _subscriber = logs.subscribe();
+    let engine = Engine::with_codec(path.clone(), Arc::new(FailingSealCodec))
+        .expect("backup seal failure must not block startup");
+    assert!(!engine.snapshot().config.proxies[0].has_password);
+    assert_eq!(std::fs::read_to_string(&backup).unwrap(), plain);
+    logs.assert_warning(
+        "backup migration",
+        &["backup-migration-fake-secret", "fake-sensitive-detail"],
+    );
+    drop(engine);
+    test_engine(path).expect("next startup retries backup migration");
+    assert!(!std::fs::read_to_string(backup)
+        .unwrap()
+        .contains("backup-migration-fake-secret"));
+}
+
+#[test]
+fn startup_backup_read_failure_preserves_backup_and_warns() {
+    use std::os::windows::fs::OpenOptionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let backup = dir.path().join("config.toml.bak");
+    Config::seed().save_with(&path, &FakeCodec).unwrap();
+    let plain = "password = 'unreadable-backup-fake-secret'\ninvalid = [";
+    std::fs::write(&backup, plain).unwrap();
+    let locked = std::fs::OpenOptions::new()
+        .read(true)
+        .share_mode(0)
+        .open(&backup)
+        .unwrap();
+    let logs = StartupLogs::default();
+    let _subscriber = logs.subscribe();
+    test_engine(path).expect("backup I/O failure must not block startup");
+    assert!(backup.exists());
+    logs.assert_warning("backup load", &["unreadable-backup-fake-secret"]);
+    drop(locked);
+    assert_eq!(std::fs::read_to_string(backup).unwrap(), plain);
+}
+
+#[test]
+fn startup_removes_leftover_save_temps_without_changing_configs() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("config.toml");
+    let backup = dir.path().join("config.toml.bak");
+    Config::seed().save_with(&path, &FakeCodec).unwrap();
+    std::fs::copy(&path, &backup).unwrap();
+    let primary_before = std::fs::read(&path).unwrap();
+    let backup_before = std::fs::read(&backup).unwrap();
+    let temps = [
+        dir.path().join("config.toml.tmp"),
+        dir.path().join("config.toml.bak.tmp"),
+    ];
+    for temp in &temps {
+        std::fs::write(temp, "password = 'leftover-fake-secret'").unwrap();
+    }
+    test_engine(path.clone()).unwrap();
+    for temp in &temps {
+        assert!(!temp.exists(), "leftover plaintext temp must be removed");
+    }
+    assert_eq!(std::fs::read(path).unwrap(), primary_before);
+    assert_eq!(std::fs::read(backup).unwrap(), backup_before);
+}
+
+#[test]
+fn startup_temp_removal_failure_warns_and_continues() {
+    use std::os::windows::fs::OpenOptionsExt;
+    for suffix in ["config.toml.tmp", "config.toml.bak.tmp"] {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.toml");
+        Config::seed().save_with(&path, &FakeCodec).unwrap();
+        let temp = dir.path().join(suffix);
+        std::fs::write(&temp, "password = 'locked-temp-fake-secret'").unwrap();
+        let locked = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&temp)
+            .unwrap();
+        let logs = StartupLogs::default();
+        let _subscriber = logs.subscribe();
+        test_engine(path.clone()).expect("temp cleanup failure must not block startup");
+        assert!(temp.exists());
+        logs.assert_warning("temp cleanup", &["locked-temp-fake-secret"]);
+        drop(locked);
+        test_engine(path).expect("next startup retries temp cleanup");
+        assert!(!temp.exists());
+    }
+}
+
 #[test]
 fn startup_discards_invalid_legacy_backup_and_keeps_primary() {
     for malformed in [true, false] {
@@ -193,11 +394,12 @@ fn startup_surfaces_backup_removal_failure() {
         .share_mode(1) // FILE_SHARE_READ, deliberately no FILE_SHARE_DELETE.
         .open(&backup)
         .unwrap();
-    let error = test_engine(path)
-        .err()
-        .expect("removal failure must surface");
-    assert!(error.downcast_ref::<std::io::Error>().is_some());
+    let logs = StartupLogs::default();
+    let _subscriber = logs.subscribe();
+    let engine = test_engine(path).expect("backup removal failure must not block startup");
+    assert!(!engine.snapshot().config.proxies[0].has_password);
     assert!(backup.exists());
+    logs.assert_warning("backup removal", &["legacy-plaintext"]);
 }
 
 #[tokio::test]
