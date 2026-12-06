@@ -1,6 +1,6 @@
 //! Settings page: General, Appearance, Geo data, Backup, Updates, Leak check.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use eframe::egui;
@@ -230,19 +230,40 @@ pub struct SettingsState {
     /// A parsed import waiting for the Yes/No answer.
     confirm: Option<Config>,
     import_rx: Option<oneshot::Receiver<Response>>,
+    export_pending: Option<(PathBuf, oneshot::Receiver<Response>)>,
     /// Result line under the Backup buttons.
     message: Option<(bool, String)>,
 }
 
-/// Text of `cfg` for export; proxy passwords only when asked.
-pub fn export_text(cfg: &Config, with_passwords: bool) -> String {
-    let mut c = cfg.clone();
-    if !with_passwords {
-        for p in &mut c.proxies {
-            p.password = None;
-        }
+const EXPORT_PASSWORD_WARNING: &str = "The file will contain your proxy passwords in plain text.";
+
+fn export_request(include_passwords: bool) -> Request {
+    Request::ExportConfig { include_passwords }
+}
+
+fn export_reply(reply: Response) -> Result<(String, usize), String> {
+    match reply {
+        // Older services did not report omitted passwords.
+        Response::ConfigText(text) => Ok((text, 0)),
+        Response::ConfigExport {
+            text,
+            unreadable_passwords,
+        } => Ok((text, unreadable_passwords)),
+        Response::Error(error) => Err(format!("Export failed: {error}")),
+        _ => Err("Export failed: unexpected service reply.".into()),
     }
-    toml::to_string_pretty(&c).unwrap_or_default()
+}
+
+fn write_export(path: &Path, reply: Response) -> Result<String, String> {
+    let (text, unreadable_passwords) = export_reply(reply)?;
+    std::fs::write(path, text).map_err(|e| format!("Export failed: {e}"))?;
+    let mut message = format!("Exported to {}", path.display());
+    if unreadable_passwords > 0 {
+        message.push_str(&format!(
+            "\n{unreadable_passwords} proxy password(s) couldn't be read and were not exported."
+        ));
+    }
+    Ok(message)
 }
 
 /// Reads and validates an import file (at most 1 MiB).
@@ -429,6 +450,25 @@ fn geo_section(ui: &mut egui::Ui, client: &Client, req: &mut Requests, b: &mut S
 }
 
 fn backup_section(ui: &mut egui::Ui, client: &Client, b: &mut SettingsState) {
+    if let Some((path, rx)) = b.export_pending.as_mut() {
+        let result = match rx.try_recv() {
+            Ok(reply) => Some(write_export(path, reply)),
+            Err(oneshot::error::TryRecvError::Closed) => {
+                Some(Err("Export failed: disconnected.".into()))
+            }
+            Err(oneshot::error::TryRecvError::Empty) => {
+                ui.ctx().request_repaint_after(Duration::from_millis(200));
+                None
+            }
+        };
+        if let Some(result) = result {
+            b.message = Some(match result {
+                Ok(message) => (false, message),
+                Err(error) => (true, error),
+            });
+            b.export_pending = None;
+        }
+    }
     if let Some(rx) = b.import_rx.as_mut() {
         let done = match rx.try_recv() {
             Ok(Response::Error(e)) => {
@@ -456,28 +496,19 @@ fn backup_section(ui: &mut egui::Ui, client: &Client, b: &mut SettingsState) {
     ui.add_space(theme::SM);
     widgets::toggle_row(ui, &mut b.include_passwords, "Include proxy passwords", "");
     if b.include_passwords {
-        ui.colored_label(
-            theme::palette(ui).warning,
-            "The file will contain your proxy passwords in plain text.",
-        );
+        ui.colored_label(theme::palette(ui).warning, EXPORT_PASSWORD_WARNING);
     }
     ui.horizontal(|ui| {
-        let snap = client.latest();
         if ui
-            .add_enabled_ui(snap.is_some(), |ui| {
+            .add_enabled_ui(client.connected() && b.export_pending.is_none(), |ui| {
                 widgets::button(ui, "Export…", ButtonKind::Secondary)
             })
             .inner
             .clicked()
         {
-            if let (Some(snap), Some(path)) =
-                (snap.as_ref(), file_dialog::pick_save("q2route-config.toml"))
-            {
-                let text = export_text(&snap.config, b.include_passwords);
-                b.message = Some(match std::fs::write(&path, text) {
-                    Ok(()) => (false, format!("Exported to {}", path.display())),
-                    Err(e) => (true, format!("Export failed: {e}")),
-                });
+            if let Some(path) = file_dialog::pick_save("q2route-config.toml") {
+                b.export_pending = Some((path, client.send(export_request(b.include_passwords))));
+                b.message = None;
             }
         }
         let can = client.connected() && b.import_rx.is_none() && b.confirm.is_none();
@@ -624,32 +655,109 @@ mod tests {
         output.textures_delta.clear();
     }
 
-    fn with_password() -> Config {
-        let mut c = Config::seed();
-        c.proxies[0].password = Some("hunter2".into());
-        c
+    #[test]
+    fn export_request_explicitly_carries_password_choice() {
+        for include_passwords in [false, true] {
+            assert_eq!(
+                export_request(include_passwords),
+                Request::ExportConfig { include_passwords }
+            );
+        }
     }
 
     #[test]
-    fn export_strips_passwords() {
-        let t = export_text(&with_password(), false);
-        assert!(!t.contains("password"), "{t}");
-        assert!(!t.contains("hunter2"));
+    fn export_reply_accepts_only_service_config_text() {
+        let text = "# fake backup with hunter2".to_string();
+        assert_eq!(
+            export_reply(Response::ConfigText(text.clone())),
+            Ok((text, 0))
+        );
+        assert_eq!(
+            export_reply(Response::Error("unavailable".into())),
+            Err("Export failed: unavailable".into())
+        );
+        assert_eq!(
+            export_reply(Response::Ok),
+            Err("Export failed: unexpected service reply.".into())
+        );
     }
 
     #[test]
-    fn export_with_passwords_keeps_them() {
-        let t = export_text(&with_password(), true);
-        assert!(t.contains("password = \"hunter2\""), "{t}");
+    fn export_result_warns_with_response_associated_unreadable_count() {
+        let path = temp_file("export-warning.toml", b"old content");
+        let text = "# fake exported config\n";
+        let result = write_export(
+            &path,
+            Response::ConfigExport {
+                text: text.into(),
+                unreadable_passwords: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(
+            result,
+            format!(
+                "Exported to {}\n2 proxy password(s) couldn't be read and were not exported.",
+                path.display()
+            )
+        );
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]
-    fn export_then_parse_roundtrips() {
-        let c = with_password();
-        assert_eq!(Config::parse(&export_text(&c, true)).unwrap(), c);
-        let mut stripped = c.clone();
-        stripped.proxies[0].password = None;
-        assert_eq!(Config::parse(&export_text(&c, false)).unwrap(), stripped);
+    fn export_result_without_unreadable_passwords_has_no_warning() {
+        for (name, reply) in [
+            (
+                "legacy-export.toml",
+                Response::ConfigText("# legacy".into()),
+            ),
+            (
+                "readable-export.toml",
+                Response::ConfigExport {
+                    text: "# fake readable export".into(),
+                    unreadable_passwords: 0,
+                },
+            ),
+        ] {
+            let path = temp_file(name, b"old content");
+            assert_eq!(
+                write_export(&path, reply).unwrap(),
+                format!("Exported to {}", path.display())
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn export_result_errors_never_claim_success_or_overwrite_destination() {
+        let path = temp_file("export-error.toml", b"keep me");
+        assert_eq!(
+            write_export(&path, Response::Error("unavailable".into())),
+            Err("Export failed: unavailable".into())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let result = write_export(
+            &path,
+            Response::ConfigExport {
+                text: "# fake export".into(),
+                unreadable_passwords: 1,
+            },
+        )
+        .unwrap_err();
+        assert!(result.starts_with("Export failed:"), "{result}");
+        assert!(!result.contains("were not exported"), "{result}");
+        std::fs::remove_dir(path).unwrap();
+    }
+
+    #[test]
+    fn plaintext_export_warning_is_preserved() {
+        assert_eq!(
+            EXPORT_PASSWORD_WARNING,
+            "The file will contain your proxy passwords in plain text."
+        );
     }
 
     fn temp_file(name: &str, bytes: &[u8]) -> std::path::PathBuf {
@@ -679,7 +787,7 @@ mod tests {
     #[test]
     fn import_good_file() {
         let c = Config::seed();
-        let p = temp_file("ok.toml", export_text(&c, false).as_bytes());
+        let p = temp_file("ok.toml", toml::to_string_pretty(&c).unwrap().as_bytes());
         let got = read_import(&p);
         std::fs::remove_file(&p).ok();
         assert_eq!(got.unwrap(), c);

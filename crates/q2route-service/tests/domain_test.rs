@@ -26,6 +26,10 @@ fn test_config() -> Config {
         port: 10808,
         username: None,
         password: None,
+        password_enc: None,
+        has_password: false,
+        password_unreadable: false,
+        clear_password: false,
     }];
     cfg.groups = vec![
         Group {

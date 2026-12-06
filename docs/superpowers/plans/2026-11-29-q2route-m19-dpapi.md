@@ -1,0 +1,7 @@
+# M19 — protected proxy secrets
+
+Work exclusively in D:/Q2Route-m19, m19 from main f5c8ce8 (0.7.0). No live data, services, production processes, network tests, ignored tests, merge/rebase/push or new crates.
+
+Core owns SecretCodec and explicit load_with/save_with using disk conversion; preserve parse/to_string backup semantics. Proxy runtime flags has_password/password_unreadable defaulted; retain opaque password_enc internally for lossless unreadable preservation, exclude it from snapshots/exports. Production service persistence always uses injected codec; ordinary test constructors use an explicit fake. Native service selects user-scoped DPAPI with UI forbidden, fixed entropy and RAII LocalFree. Startup migrates plaintext atomically and removes/reseals backups. Redact snapshot clone before serialization; keep existing secret on Upsert None; explicit clear flag with backwards compatibility. Export passwords requires explicit request handled by service.
+
+Ownership: core config/IPC/tests and struct construction compatibility; service secret module and features; parent engine wiring and IPC; UI proxies/settings/helpers agent. Coordinate APIs before edits, no new dependencies. Tests first per area; fake codec roundtrip/unreadable retention/migration, current-user DPAPI/wrong entropy, temp migration/backup, IPC redaction/upsert/export/compat, UI mappings. Final fmt, all-target offline Clippy -D warnings, full offline workspace tests, P1–P6 manual smoke marked not run, commit and report.

@@ -8,16 +8,43 @@ use std::path::Path;
 pub type ProfileId = String;
 pub type GroupId = String;
 
+/// Platform-neutral protection for persisted proxy credentials.
+pub trait SecretCodec {
+    fn seal(&self, plain: &str) -> Result<String, String>;
+    fn open(&self, sealed: &str) -> Result<String, String>;
+
+    /// Accept only this codec's storage envelope, never arbitrary plaintext.
+    /// Codecs supporting foreign/unreadable blobs must override this with
+    /// format-only validation so valid ciphertext survives unavailable keys.
+    fn validate_sealed(&self, sealed: &str) -> bool {
+        self.open(sealed).is_ok()
+    }
+}
+
+struct NoSecretCodec;
+impl SecretCodec for NoSecretCodec {
+    fn seal(&self, _: &str) -> Result<String, String> {
+        Err("secret codec required".into())
+    }
+    fn open(&self, _: &str) -> Result<String, String> {
+        Err("secret codec required".into())
+    }
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum ConfigError {
     #[error("io error: {0}")]
     Io(#[from] std::io::Error),
-    #[error("parse error: {0}")]
+    // TOML diagnostics include source excerpts and invalid values. Never display
+    // the underlying error in IPC/UI diagnostics, even for type errors.
+    #[error("parse error: invalid TOML configuration")]
     Parse(#[from] toml::de::Error),
     #[error("serialize error: {0}")]
     Serialize(#[from] toml::ser::Error),
     #[error("invalid config: {0}")]
     Invalid(String),
+    #[error("secret codec error")]
+    Codec,
 }
 
 #[derive(Serialize, Deserialize, Clone, Copy, Debug, PartialEq, Eq)]
@@ -39,6 +66,15 @@ pub struct ProxyProfile {
     pub username: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub password: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub password_enc: Option<String>,
+    #[serde(default)]
+    pub has_password: bool,
+    #[serde(default)]
+    pub password_unreadable: bool,
+    /// IPC update intent; never persisted.
+    #[serde(default)]
+    pub clear_password: bool,
 }
 
 /// TOML: `"direct"` | `"block"` | `{ proxy = "<id>" }`.
@@ -296,6 +332,10 @@ impl Config {
                 port: 10808,
                 username: None,
                 password: None,
+                password_enc: None,
+                has_password: false,
+                password_unreadable: false,
+                clear_password: false,
             }],
             groups: vec![
                 group(
@@ -371,23 +411,72 @@ impl Config {
         }
     }
 
-    /// Load from `path`; a missing file yields (and saves) the seed config.
+    /// Non-secret persistence only. Plaintext secrets require an explicit codec.
     pub fn load(path: &Path) -> Result<Config, ConfigError> {
+        let config = Self::load_with(path, &NoSecretCodec)?;
+        if config.needs_secret_migration() {
+            return Err(ConfigError::Codec);
+        }
+        Ok(config)
+    }
+
+    /// Loads protected secrets; unreadable blobs are retained, never discarded.
+    /// The caller must immediately save when `needs_secret_migration()` is true.
+    pub fn load_with(path: &Path, codec: &dyn SecretCodec) -> Result<Config, ConfigError> {
         match std::fs::read_to_string(path) {
             Ok(s) => {
-                let (c, migrated) = Config::parse_migrated(&s)?;
+                let (mut c, migrated) = Config::parse_migrated(&s)?;
+                c.open_secrets(codec);
                 if migrated {
-                    c.save(path)?;
+                    c.save_with(path, codec)?;
                 }
                 Ok(c)
             }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
                 let c = Config::seed();
-                c.save(path)?;
+                c.save_with(path, codec)?;
                 Ok(c)
             }
             Err(e) => Err(e.into()),
         }
+    }
+
+    pub fn needs_secret_migration(&self) -> bool {
+        self.proxies
+            .iter()
+            .any(|p| p.password.is_some() && p.password_enc.is_none())
+    }
+
+    /// Opens imported or persisted blobs without failing the whole configuration.
+    /// Callers can warn using only the names of proxies marked unreadable.
+    pub fn open_secrets(&mut self, codec: &dyn SecretCodec) {
+        for p in &mut self.proxies {
+            p.password_unreadable = false;
+            if p.password.is_some() {
+                // A supplied plaintext backup takes precedence over a stale blob
+                // and must be marked for resealing by the migration caller.
+                p.password_enc = None;
+            } else if let Some(sealed) = &p.password_enc {
+                match codec.open(sealed) {
+                    Ok(plain) => p.password = Some(plain),
+                    Err(_) => p.password_unreadable = true,
+                }
+            }
+            p.has_password = p.password.is_some() || p.password_enc.is_some();
+            p.clear_password = false;
+        }
+    }
+
+    /// IPC snapshots and password-free exports must remove both secret forms.
+    pub fn redacted(&self) -> Self {
+        let mut c = self.clone();
+        for p in &mut c.proxies {
+            p.has_password = p.has_password || p.password.is_some() || p.password_enc.is_some();
+            p.password = None;
+            p.password_enc = None;
+            p.clear_password = false;
+        }
+        c
     }
 
     /// Parses TOML text, migrates it and validates it. Used by `load` and by
@@ -396,7 +485,31 @@ impl Config {
         Config::parse_migrated(s).map(|(c, _)| c)
     }
 
-    fn parse_migrated(s: &str) -> Result<(Config, bool), ConfigError> {
+    /// Explicit backup serialization, not a persistence API. Call `redacted`
+    /// first unless the user explicitly requested passwords in their backup.
+    pub fn to_string(&self) -> Result<String, ConfigError> {
+        let value = self.serializable_value()?;
+        Ok(toml::to_string_pretty(&value)?)
+    }
+
+    /// Runtime-only IPC fields are never part of a backup or disk document.
+    fn serializable_value(&self) -> Result<toml::Value, ConfigError> {
+        let mut value = toml::Value::try_from(self)?;
+        if let Some(proxies) = value.get_mut("proxies").and_then(toml::Value::as_array_mut) {
+            for proxy in proxies {
+                if let Some(table) = proxy.as_table_mut() {
+                    table.remove("has_password");
+                    table.remove("password_unreadable");
+                    table.remove("clear_password");
+                }
+            }
+        }
+        Ok(value)
+    }
+
+    /// Parse and validate without writing, reporting whether seed migration changed it.
+    /// Service startup uses this to make persistence retries best effort.
+    pub fn parse_migrated(s: &str) -> Result<(Config, bool), ConfigError> {
         let mut c: Config = toml::from_str(s)?;
         // Migrate first: it drops entries older versions accepted
         // and validation now rejects.
@@ -485,9 +598,27 @@ impl Config {
         true
     }
 
-    /// Atomic save: write a temp file next to `path`, then rename over it.
+    /// Non-secret persistence only: never silently writes plaintext credentials.
     pub fn save(&self, path: &Path) -> Result<(), ConfigError> {
-        let text = toml::to_string_pretty(self)?;
+        self.save_with(path, &NoSecretCodec)
+    }
+
+    /// Seal before touching disk, then atomically replace the destination.
+    pub fn save_with(&self, path: &Path, codec: &dyn SecretCodec) -> Result<(), ConfigError> {
+        let mut disk = self.clone();
+        for p in &mut disk.proxies {
+            if let Some(plain) = p.password.take() {
+                p.password_enc = Some(codec.seal(&plain).map_err(|_| ConfigError::Codec)?);
+            }
+            if let Some(sealed) = &p.password_enc {
+                if !codec.validate_sealed(sealed) {
+                    return Err(ConfigError::Invalid(
+                        "invalid protected secret format".into(),
+                    ));
+                }
+            }
+        }
+        let text = disk.to_string()?;
         if let Some(dir) = path.parent() {
             std::fs::create_dir_all(dir)?;
         }
@@ -631,10 +762,25 @@ impl Config {
         })
     }
 
-    /// Insert a proxy, or replace the one with the same id.
-    pub fn upsert_proxy(&mut self, p: ProxyProfile) -> Result<(), ConfigError> {
+    /// Missing password means keep; an explicit clear removes both secret forms.
+    pub fn upsert_proxy(&mut self, mut p: ProxyProfile) -> Result<(), ConfigError> {
         self.mutate(|c| {
-            match c.proxies.iter_mut().find(|x| x.id == p.id) {
+            let existing = c.proxies.iter_mut().find(|x| x.id == p.id);
+            if p.clear_password {
+                p.password = None;
+                p.password_enc = None;
+                p.password_unreadable = false;
+            } else if p.password.is_some() {
+                p.password_enc = None;
+                p.password_unreadable = false;
+            } else if let Some(slot) = existing.as_deref() {
+                p.password = slot.password.clone();
+                p.password_enc = slot.password_enc.clone();
+                p.password_unreadable = slot.password_unreadable;
+            }
+            p.has_password = p.password.is_some() || p.password_enc.is_some();
+            p.clear_password = false;
+            match existing {
                 Some(slot) => *slot = p,
                 None => c.proxies.push(p),
             }

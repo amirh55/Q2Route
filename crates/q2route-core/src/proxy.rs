@@ -394,7 +394,7 @@ async fn http(s: &mut Seen<'_>, p: &ProxyProfile, t: &Target) -> Result<(), Prox
     let ok_ver = it.next().is_some_and(|v| v.starts_with("HTTP/1."));
     let code: u16 = it.next().and_then(|c| c.parse().ok()).unwrap_or(0);
     if !ok_ver || code == 0 {
-        return Err(ProxyError::Protocol(format!("bad status line: {line}")));
+        return Err(ProxyError::Protocol("bad status line".into()));
     }
     match code {
         200..=299 => Ok(()),

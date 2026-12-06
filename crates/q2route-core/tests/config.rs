@@ -322,6 +322,10 @@ fn upsert_and_delete_proxy() {
         port: 8080,
         username: None,
         password: None,
+        password_enc: None,
+        has_password: false,
+        password_unreadable: false,
+        clear_password: false,
     };
     c.upsert_proxy(p.clone()).unwrap();
     assert_eq!(c.proxies.len(), 2);

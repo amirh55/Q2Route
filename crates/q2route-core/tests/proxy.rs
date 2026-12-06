@@ -17,6 +17,10 @@ fn profile(kind: ProxyKind, port: u16, auth: Option<(&str, &str)>) -> ProxyProfi
         port,
         username: auth.map(|a| a.0.to_string()),
         password: auth.map(|a| a.1.to_string()),
+        password_enc: None,
+        has_password: auth.is_some(),
+        password_unreadable: false,
+        clear_password: false,
     }
 }
 
@@ -235,6 +239,28 @@ async fn http_connect_ok() {
         "{req}"
     );
     assert!(req.contains("Proxy-Authorization: Basic dTpw\r\n"), "{req}");
+}
+
+#[tokio::test]
+async fn malformed_http_status_never_echoes_peer_secrets() {
+    let (l, port) = listen().await;
+    let srv = tokio::spawn(async move {
+        let (mut s, _) = l.accept().await.unwrap();
+        let mut buf = [0u8; 512];
+        let _ = s.read(&mut buf).await.unwrap();
+        s.write_all(b"hunter2-fake-reflected-secret\r\n\r\n")
+            .await
+            .unwrap();
+    });
+    let r = connect_via(
+        &profile(ProxyKind::Http, port, None),
+        &Target::Ip("203.0.113.1:443".parse().unwrap()),
+        T,
+    )
+    .await;
+    let error = r.unwrap_err().to_string();
+    assert!(!error.contains("hunter2"));
+    srv.await.unwrap();
 }
 
 #[tokio::test]

@@ -16,7 +16,7 @@ use std::time::Duration;
 
 use arc_swap::ArcSwap;
 use dashmap::DashSet;
-use q2route_core::config::{Config, ConfigError, ProfileId};
+use q2route_core::config::{Config, ConfigError, ProfileId, SecretCodec};
 use q2route_core::domain_map::DomainMap;
 use q2route_core::ipc::{Event, ProcEntry, Request, Response, StateSnapshot};
 use q2route_core::process_tree::ProcessTree;
@@ -59,6 +59,7 @@ pub struct Engine {
 
 struct Inner {
     config_path: PathBuf,
+    codec: Arc<dyn SecretCodec + Send + Sync>,
     wfp: Arc<dyn Wfp>,
     blocks_installed: AtomicBool,
     permit: Mutex<PermitState>,
@@ -144,12 +145,30 @@ impl Engine {
             &winapi::list_processes(),
             Arc::new(NativeWfp),
             false,
+            Arc::new(crate::secret::DpapiCodec),
         )
     }
 
     /// Safe injected constructor: routing is simulated and no capture opens.
     pub fn with_wfp(config_path: PathBuf, wfp: Arc<dyn Wfp>) -> Result<Engine> {
-        Self::construct(config_path, &[], wfp, true)
+        Self::with_wfp_and_codec(config_path, wfp, Arc::new(crate::secret::DpapiCodec))
+    }
+
+    /// Safe control-plane constructor with an explicitly supplied secret codec.
+    pub fn with_codec(
+        config_path: PathBuf,
+        codec: Arc<dyn SecretCodec + Send + Sync>,
+    ) -> Result<Engine> {
+        Self::with_wfp_and_codec(config_path, Arc::new(FakeWfp::default()), codec)
+    }
+
+    /// Uses simulated routing and never opens native capture or WFP.
+    pub fn with_wfp_and_codec(
+        config_path: PathBuf,
+        wfp: Arc<dyn Wfp>,
+        codec: Arc<dyn SecretCodec + Send + Sync>,
+    ) -> Result<Engine> {
+        Self::construct(config_path, &[], wfp, true, codec)
     }
 
     #[cfg(test)]
@@ -157,7 +176,13 @@ impl Engine {
         config_path: PathBuf,
         procs: &[q2route_core::process_tree::ProcInfo],
     ) -> Result<Engine> {
-        Self::construct(config_path, procs, Arc::new(FakeWfp::default()), true)
+        Self::construct(
+            config_path,
+            procs,
+            Arc::new(FakeWfp::default()),
+            true,
+            Arc::new(app_rule_tests::FakeCodec),
+        )
     }
 
     fn construct(
@@ -165,8 +190,9 @@ impl Engine {
         procs: &[q2route_core::process_tree::ProcInfo],
         wfp: Arc<dyn Wfp>,
         fake_routing: bool,
+        codec: Arc<dyn SecretCodec + Send + Sync>,
     ) -> Result<Engine> {
-        let cfg = Config::load(&config_path)?;
+        let cfg = load_protected(&config_path, codec.as_ref())?;
         let installed = cfg.settings.kill_switch;
         if installed {
             if let Err(error) = wfp.install_blocks(&BlockSpec::from_settings(&cfg.settings)) {
@@ -207,6 +233,7 @@ impl Engine {
         Ok(Engine {
             inner: Arc::new(Inner {
                 config_path,
+                codec,
                 wfp,
                 blocks_installed: AtomicBool::new(installed),
                 permit: Mutex::new(PermitState::default()),
@@ -263,6 +290,104 @@ impl Engine {
     }
 }
 
+/// All service reads use the codec, including old backups. Once the primary
+/// loads, migration and cleanup must not prevent IPC recovery from starting.
+fn load_protected(path: &std::path::Path, codec: &dyn SecretCodec) -> Result<Config> {
+    let (cfg, migrated) = load_for_migration(path, codec, true)?;
+    warn_unreadable(&cfg);
+    let mut backup = path.as_os_str().to_os_string();
+    backup.push(".bak");
+    let backup = PathBuf::from(backup);
+    // save_with appends .tmp to each destination. Clean crash leftovers before
+    // retrying migration, including when that migration will fail again.
+    for destination in [path, backup.as_path()] {
+        let mut temp = destination.as_os_str().to_os_string();
+        temp.push(".tmp");
+        if let Err(error) = std::fs::remove_file(PathBuf::from(temp)) {
+            if error.kind() != std::io::ErrorKind::NotFound {
+                tracing::warn!("Config temp cleanup failed; will retry next startup");
+            }
+        }
+    }
+    if (migrated || cfg.needs_secret_migration()) && cfg.save_with(path, codec).is_err() {
+        tracing::warn!("Config primary migration failed; keeping loaded config and retrying later");
+    }
+    match backup.try_exists() {
+        Ok(true) => match load_for_migration(&backup, codec, false) {
+            Ok((old, migrated)) => {
+                warn_unreadable(&old);
+                if (migrated || old.needs_secret_migration())
+                    && old.save_with(&backup, codec).is_err()
+                {
+                    tracing::warn!("Config backup migration failed; retaining backup for retry");
+                }
+            }
+            Err(ConfigError::Parse(_) | ConfigError::Invalid(_)) => {
+                // Only genuinely malformed backups are disposable. Codec and
+                // I/O failures may be transient and must preserve the backup.
+                if std::fs::remove_file(&backup).is_err() {
+                    tracing::warn!("Config backup removal failed; retaining backup for retry");
+                }
+            }
+            Err(_) => {
+                tracing::warn!("Config backup load failed; retaining backup for retry");
+            }
+        },
+        Ok(false) => {}
+        Err(_) => {
+            tracing::warn!("Config backup existence check failed; will retry next startup");
+        }
+    }
+    Ok(cfg)
+}
+
+/// Read existing files without Config::load_with's automatic seed-migration
+/// write: persistence failures after parsing are handled by load_protected.
+fn load_for_migration(
+    path: &std::path::Path,
+    codec: &dyn SecretCodec,
+    seed_missing: bool,
+) -> std::result::Result<(Config, bool), ConfigError> {
+    match std::fs::read_to_string(path) {
+        Ok(text) => {
+            let (mut cfg, migrated) = Config::parse_migrated(&text)?;
+            cfg.open_secrets(codec);
+            Ok((cfg, migrated))
+        }
+        Err(error) if seed_missing && error.kind() == std::io::ErrorKind::NotFound => {
+            Config::load_with(path, codec).map(|cfg| (cfg, false))
+        }
+        Err(error) => Err(error.into()),
+    }
+}
+
+fn warn_unreadable(cfg: &Config) {
+    for proxy in &cfg.proxies {
+        if proxy.password_unreadable {
+            tracing::warn!(proxy = %proxy.name, "Proxy password cannot be read");
+        }
+    }
+}
+
+fn merge_secret(proxy: &mut q2route_core::config::ProxyProfile, current: &Config) {
+    if proxy.clear_password {
+        proxy.password = None;
+        proxy.password_enc = None;
+        proxy.password_unreadable = false;
+    } else if proxy.password.is_some() {
+        proxy.password_enc = None;
+        proxy.password_unreadable = false;
+    } else if proxy.password_enc.is_none() {
+        if let Some(old) = current.proxies.iter().find(|old| old.id == proxy.id) {
+            proxy.password = old.password.clone();
+            proxy.password_enc = old.password_enc.clone();
+            proxy.password_unreadable = old.password_unreadable;
+        }
+    }
+    proxy.has_password = proxy.password.is_some() || proxy.password_enc.is_some();
+    proxy.clear_password = false;
+}
+
 fn mutex<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(|e| e.into_inner())
 }
@@ -284,7 +409,9 @@ impl Inner {
         }
         let _g = self.cfg_lock.lock().await;
         let path = self.config_path.clone();
-        let cfg = tokio::task::spawn_blocking(move || Config::load(&path)).await??;
+        let codec = self.codec.clone();
+        let cfg =
+            tokio::task::spawn_blocking(move || load_protected(&path, codec.as_ref())).await??;
         let old = self.relay().cfg.load_full();
         let rules = self.geo.compile(&cfg)?;
         if let Err(e) = self.apply_blocks(&cfg) {
@@ -552,7 +679,11 @@ impl Inner {
             }
         }
         let path = self.config_path.clone();
-        let saved = tokio::task::spawn_blocking(move || next.save(&path).map(|()| next)).await;
+        let codec = self.codec.clone();
+        let saved = tokio::task::spawn_blocking(move || {
+            next.save_with(&path, codec.as_ref()).map(|()| next)
+        })
+        .await;
         let next = match saved {
             Ok(Ok(next)) => next,
             error => {
@@ -662,18 +793,31 @@ impl Inner {
     /// one of the same id.
     async fn import_config(&self, new: Config) -> Response {
         let mut new = new;
+        if new
+            .proxies
+            .iter()
+            .filter_map(|p| p.password_enc.as_deref())
+            .any(|sealed| !self.codec.validate_sealed(sealed))
+        {
+            return Response::Error("invalid protected secret format".into());
+        }
         new.migrate();
+        let clear: Vec<_> = new.proxies.iter().map(|p| p.clear_password).collect();
+        new.open_secrets(self.codec.as_ref());
+        for (proxy, clear) in new.proxies.iter_mut().zip(clear) {
+            proxy.clear_password = clear;
+        }
+        warn_unreadable(&new);
         if let Err(e) = new.validate() {
             return Response::Error(e.to_string());
         }
         let path = self.config_path.clone();
+        let codec = self.codec.clone();
+        let current = self.relay().cfg.load_full();
         let bak = tokio::task::spawn_blocking(move || {
-            let mut bak = path.clone().into_os_string();
+            let mut bak = path.into_os_string();
             bak.push(".bak");
-            match std::fs::copy(&path, bak) {
-                Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
-                _ => Ok(()),
-            }
+            current.save_with(std::path::Path::new(&bak), codec.as_ref())
         })
         .await;
         match bak {
@@ -683,13 +827,7 @@ impl Inner {
         }
         self.apply(|c| {
             for p in &mut new.proxies {
-                if p.password.is_none() {
-                    p.password = c
-                        .proxies
-                        .iter()
-                        .find(|o| o.id == p.id)
-                        .and_then(|o| o.password.clone());
-                }
+                merge_secret(p, c);
             }
             *c = new;
             Ok(())
@@ -704,7 +842,7 @@ impl Inner {
                 && !self.running.load(Ordering::SeqCst),
             kill_switch_skipped_apps: self.wfp.skipped_apps(),
             running: self.running.load(Ordering::SeqCst),
-            config: Config::clone(&self.relay().cfg.load()),
+            config: self.relay().cfg.load().redacted(),
             groups,
             proxy_up: mutex(&self.proxy_up).clone(),
             total_up_bps,
@@ -786,7 +924,18 @@ impl Inner {
                     .await
                     .unwrap_or_default(),
             ),
-            Request::UpsertProxy(p) => self.apply(|c| c.upsert_proxy(p)).await,
+            Request::UpsertProxy(mut p) => {
+                if p.password_enc.is_some() {
+                    return Response::Error(
+                        "UpsertProxy does not accept protected passwords".into(),
+                    );
+                }
+                // Runtime status belongs to the service, never to IPC callers.
+                // upsert_proxy restores existing trusted secret state by id.
+                p.has_password = false;
+                p.password_unreadable = false;
+                self.apply(|c| c.upsert_proxy(p)).await
+            }
             Request::DeleteProxy { id } => self.apply(|c| c.delete_proxy(&id)).await,
             Request::TestProxy { id } => {
                 let profile = self
@@ -839,6 +988,29 @@ impl Inner {
             Request::GetGeoStatus => Response::Geo(self.geo.status()),
             Request::UpdateGeo => self.update_geo().await,
             Request::ImportConfig(cfg) => self.import_config(cfg).await,
+            Request::ExportConfig { include_passwords } => {
+                let mut cfg = if include_passwords {
+                    Config::clone(&self.relay().cfg.load())
+                } else {
+                    self.relay().cfg.load().redacted()
+                };
+                let unreadable_passwords = if include_passwords {
+                    cfg.proxies.iter().filter(|p| p.password_unreadable).count()
+                } else {
+                    0
+                };
+                for p in &mut cfg.proxies {
+                    p.password_enc = None;
+                }
+                match cfg.to_string() {
+                    Ok(text) if unreadable_passwords > 0 => Response::ConfigExport {
+                        text,
+                        unreadable_passwords,
+                    },
+                    Ok(text) => Response::ConfigText(text),
+                    Err(e) => Response::Error(e.to_string()),
+                }
+            }
             Request::GetLog { after } => Response::Log(crate::log_ring::global().since(after)),
             Request::GetUsage => Response::Usage(self.relay().usage.report()),
             Request::SetDataUsage { enabled } => {
@@ -1107,6 +1279,21 @@ fn spawn_periodic(shared: Arc<Shared>, state: Arc<RunState>, cancel: Cancellatio
 #[cfg(test)]
 mod app_rule_tests {
     use super::*;
+    pub(super) struct FakeCodec;
+    impl SecretCodec for FakeCodec {
+        fn seal(&self, plain: &str) -> std::result::Result<String, String> {
+            Ok(format!("fake:{}", plain.chars().rev().collect::<String>()))
+        }
+        fn open(&self, sealed: &str) -> std::result::Result<String, String> {
+            sealed
+                .strip_prefix("fake:")
+                .map(|s| s.chars().rev().collect())
+                .ok_or_else(|| "unreadable fake blob".into())
+        }
+    }
+    fn with_wfp(path: PathBuf, wfp: Arc<dyn Wfp>) -> Result<Engine> {
+        Engine::with_wfp_and_codec(path, wfp, Arc::new(FakeCodec))
+    }
     use q2route_core::config::{Action, AppRule, Protocol};
     use q2route_core::decide::{decide, Decision, FlowInfo, Route};
     use q2route_core::process_tree::ProcInfo;
@@ -1115,7 +1302,7 @@ mod app_rule_tests {
     async fn terminated_relay_cannot_publish_startup_permit() {
         let dir = tempfile::tempdir().unwrap();
         let fake = Arc::new(FakeWfp::default());
-        let engine = Engine::with_wfp(dir.path().join("config.toml"), fake.clone()).unwrap();
+        let engine = with_wfp(dir.path().join("config.toml"), fake.clone()).unwrap();
         engine
             .handle(Request::SetKillSwitch {
                 enabled: true,
@@ -1140,8 +1327,7 @@ mod app_rule_tests {
         runtime.block_on(async {
             let dir = tempfile::tempdir().unwrap();
             let fake = Arc::new(FakeWfp::default());
-            let engine =
-                Arc::new(Engine::with_wfp(dir.path().join("config.toml"), fake.clone()).unwrap());
+            let engine = Arc::new(with_wfp(dir.path().join("config.toml"), fake.clone()).unwrap());
             engine.start().await.unwrap();
             let (release, held) = std::sync::mpsc::channel();
             let (ready, wait) = tokio::sync::oneshot::channel();
@@ -1186,7 +1372,7 @@ mod app_rule_tests {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
         let fake = Arc::new(FakeWfp::default());
-        let engine = Engine::with_wfp(path.clone(), fake.clone()).unwrap();
+        let engine = with_wfp(path.clone(), fake.clone()).unwrap();
         let mut cfg = Config::load(&path).unwrap();
         cfg.settings.kill_switch = true;
         cfg.save(&path).unwrap();
@@ -1206,7 +1392,7 @@ mod app_rule_tests {
     async fn routing_exit_revokes_guard_and_reports_persistent_blocks() {
         let dir = tempfile::tempdir().unwrap();
         let fake = Arc::new(FakeWfp::default());
-        let engine = Engine::with_wfp(dir.path().join("config.toml"), fake.clone()).unwrap();
+        let engine = with_wfp(dir.path().join("config.toml"), fake.clone()).unwrap();
         assert_eq!(
             engine
                 .handle(Request::SetKillSwitch {

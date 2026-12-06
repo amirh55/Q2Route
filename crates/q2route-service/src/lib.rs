@@ -15,6 +15,7 @@ pub mod nat;
 pub mod packet_loop;
 pub mod proxy_servers;
 pub mod relay;
+pub mod secret;
 pub mod stats;
 #[cfg(test)]
 mod test_util;

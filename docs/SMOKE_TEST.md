@@ -4,6 +4,19 @@ Manual end-to-end checks on the target machine, using the portable build in
 `dist\Q2Route`. Fill in the **Result** column (pass / fail plus what you saw)
 and commit with the message `docs: m1 smoke test results`.
 
+## M19: protected proxy passwords (manual acceptance)
+
+These live-service checks are **not run** during implementation. Do not follow the historical build/service lifecycle instructions below without separate authorization.
+
+| ID | Check | Expected | Result |
+|---|---|---|---|
+| P1 | Update an existing plaintext configuration. | No plaintext password remains in config.toml or service backup; proxy still authenticates. | Not run |
+| P2 | Edit proxy without retyping password. | Saved password retained. | Not run |
+| P3 | Clear password explicitly. | Stored credential removed. | Not run |
+| P4 | Export without / with passwords. | Without: neither password nor password_enc; with: explicitly warned plaintext backup works. | Not run |
+| P5 | Import backup with plaintext passwords. | Passwords sealed before service persistence. | Not run |
+| P6 | Copy encrypted configuration from another PC. | Proxy warning: Password can't be read on this PC; enter it again. Blob survives unrelated saves until replacement. | Not run |
+
 ## Get the build
 
 Build it from the repo root (stop the service first if it is running, because
