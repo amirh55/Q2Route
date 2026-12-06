@@ -109,7 +109,8 @@ fn main() -> eframe::Result {
         viewport: egui::ViewportBuilder::default()
             .with_title(TITLE)
             .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([520.0, 360.0]),
+            .with_min_inner_size([520.0, 360.0])
+            .with_icon(std::sync::Arc::new(q2route_ui::app_icon())),
         ..Default::default()
     };
     eframe::run_native(

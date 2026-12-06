@@ -20,6 +20,7 @@ ArchitecturesInstallIn64BitMode=x64compatible
 CloseApplications=yes
 RestartApplications=no
 UninstallDisplayIcon={app}\q2route.exe
+SetupIconFile=..\assets\branding\q2route-app.ico
 OutputDir=..\dist
 OutputBaseFilename=Q2Route-Setup-{#AppVersion}
 SolidCompression=yes
