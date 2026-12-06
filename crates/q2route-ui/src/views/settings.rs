@@ -241,12 +241,29 @@ fn export_request(include_passwords: bool) -> Request {
     Request::ExportConfig { include_passwords }
 }
 
-fn export_reply(reply: Response) -> Result<String, String> {
+fn export_reply(reply: Response) -> Result<(String, usize), String> {
     match reply {
-        Response::ConfigText(text) => Ok(text),
+        // Older services did not report omitted passwords.
+        Response::ConfigText(text) => Ok((text, 0)),
+        Response::ConfigExport {
+            text,
+            unreadable_passwords,
+        } => Ok((text, unreadable_passwords)),
         Response::Error(error) => Err(format!("Export failed: {error}")),
         _ => Err("Export failed: unexpected service reply.".into()),
     }
+}
+
+fn write_export(path: &Path, reply: Response) -> Result<String, String> {
+    let (text, unreadable_passwords) = export_reply(reply)?;
+    std::fs::write(path, text).map_err(|e| format!("Export failed: {e}"))?;
+    let mut message = format!("Exported to {}", path.display());
+    if unreadable_passwords > 0 {
+        message.push_str(&format!(
+            "\n{unreadable_passwords} proxy password(s) couldn't be read and were not exported."
+        ));
+    }
+    Ok(message)
 }
 
 /// Reads and validates an import file (at most 1 MiB).
@@ -435,11 +452,7 @@ fn geo_section(ui: &mut egui::Ui, client: &Client, req: &mut Requests, b: &mut S
 fn backup_section(ui: &mut egui::Ui, client: &Client, b: &mut SettingsState) {
     if let Some((path, rx)) = b.export_pending.as_mut() {
         let result = match rx.try_recv() {
-            Ok(reply) => Some(export_reply(reply).and_then(|text| {
-                std::fs::write(&*path, text)
-                    .map(|()| format!("Exported to {}", path.display()))
-                    .map_err(|e| format!("Export failed: {e}"))
-            })),
+            Ok(reply) => Some(write_export(path, reply)),
             Err(oneshot::error::TryRecvError::Closed) => {
                 Some(Err("Export failed: disconnected.".into()))
             }
@@ -655,7 +668,10 @@ mod tests {
     #[test]
     fn export_reply_accepts_only_service_config_text() {
         let text = "# fake backup with hunter2".to_string();
-        assert_eq!(export_reply(Response::ConfigText(text.clone())), Ok(text));
+        assert_eq!(
+            export_reply(Response::ConfigText(text.clone())),
+            Ok((text, 0))
+        );
         assert_eq!(
             export_reply(Response::Error("unavailable".into())),
             Err("Export failed: unavailable".into())
@@ -664,6 +680,76 @@ mod tests {
             export_reply(Response::Ok),
             Err("Export failed: unexpected service reply.".into())
         );
+    }
+
+    #[test]
+    fn export_result_warns_with_response_associated_unreadable_count() {
+        let path = temp_file("export-warning.toml", b"old content");
+        let text = "# fake exported config\n";
+        let result = write_export(
+            &path,
+            Response::ConfigExport {
+                text: text.into(),
+                unreadable_passwords: 2,
+            },
+        )
+        .unwrap();
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert_eq!(
+            result,
+            format!(
+                "Exported to {}\n2 proxy password(s) couldn't be read and were not exported.",
+                path.display()
+            )
+        );
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn export_result_without_unreadable_passwords_has_no_warning() {
+        for (name, reply) in [
+            (
+                "legacy-export.toml",
+                Response::ConfigText("# legacy".into()),
+            ),
+            (
+                "readable-export.toml",
+                Response::ConfigExport {
+                    text: "# fake readable export".into(),
+                    unreadable_passwords: 0,
+                },
+            ),
+        ] {
+            let path = temp_file(name, b"old content");
+            assert_eq!(
+                write_export(&path, reply).unwrap(),
+                format!("Exported to {}", path.display())
+            );
+            std::fs::remove_file(path).unwrap();
+        }
+    }
+
+    #[test]
+    fn export_result_errors_never_claim_success_or_overwrite_destination() {
+        let path = temp_file("export-error.toml", b"keep me");
+        assert_eq!(
+            write_export(&path, Response::Error("unavailable".into())),
+            Err("Export failed: unavailable".into())
+        );
+        assert_eq!(std::fs::read(&path).unwrap(), b"keep me");
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let result = write_export(
+            &path,
+            Response::ConfigExport {
+                text: "# fake export".into(),
+                unreadable_passwords: 1,
+            },
+        )
+        .unwrap_err();
+        assert!(result.starts_with("Export failed:"), "{result}");
+        assert!(!result.contains("were not exported"), "{result}");
+        std::fs::remove_dir(path).unwrap();
     }
 
     #[test]
