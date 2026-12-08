@@ -5,3 +5,4 @@ members = ["crates/q2route-core", "crates/q2route-service", "crates/q2route-ui"]
 [workspace.package]
 edition = "2021"
 version = "0.8.1"
+license = "MIT"

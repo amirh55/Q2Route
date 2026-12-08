@@ -13,6 +13,7 @@
   <a href="https://github.com/amirh55/Q2Route/releases/latest"><img src="https://img.shields.io/github/v/release/amirh55/Q2Route?label=download" alt="Latest release"></a>
   <img src="https://img.shields.io/badge/platform-Windows%2010%20%7C%2011%20x64-0078D6" alt="Windows 10 and 11, x64">
   <img src="https://img.shields.io/badge/made%20with-Rust-B7410E" alt="Made with Rust">
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-blue" alt="MIT License"></a>
 </p>
 
 <p align="center">
@@ -87,6 +88,10 @@ The installer is built with `scripts\package.ps1 -Setup` (needs Inno Setup 6).
 - نصب ساده با Installer و آپدیت از داخل برنامه.
 
 **دانلود:** فایل `Q2Route-Setup` را از [آخرین نسخه](https://github.com/amirh55/Q2Route/releases/latest) بگیرید، نصب کنید، پروکسی خود را در صفحه‌ی Proxies اضافه کنید و Start را بزنید.
+
+## License
+
+Q2Route is released under the [MIT License](LICENSE).
 
 ---
 
