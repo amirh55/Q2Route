@@ -282,11 +282,11 @@ mod tests {
         assert_eq!(
             labels,
             [
-                "Shared names (not Iranian)",
+                "Iran list exceptions",
                 "Iranian sites",
                 "Steam (off)",
                 "Games",
-                "Everything else"
+                "All other traffic"
             ]
         );
     }
@@ -296,7 +296,7 @@ mod tests {
         let mut s = snap(true);
         s.config.groups.last_mut().unwrap().enabled = false;
         let m = MenuModel::of(Some(&s));
-        assert_eq!(m.groups.last().unwrap().1, "Everything else");
+        assert_eq!(m.groups.last().unwrap().1, "All other traffic");
     }
 
     #[test]

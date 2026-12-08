@@ -54,6 +54,10 @@ Name: "{autodesktop}\Q2Route"; Filename: "{app}\q2route.exe"; Tasks: desktopicon
 Filename: "{win}\explorer.exe"; Parameters: """{app}\q2route.exe"""; Description: "Launch Q2Route"; Flags: nowait postinstall skipifsilent runasoriginaluser; Check: not SilentNoLaunch
 Filename: "{win}\explorer.exe"; Parameters: """{app}\q2route.exe"""; Flags: nowait runasoriginaluser; Check: SilentLaunch
 
+[Registry]
+; The app writes this autostart value itself (per user); only remove it on uninstall.
+Root: HKCU; Subkey: "Software\Microsoft\Windows\CurrentVersion\Run"; ValueName: "Q2Route"; ValueType: none; Flags: uninsdeletevalue dontcreatekey
+
 [UninstallRun]
 Filename: "{sys}\taskkill.exe"; Parameters: "/IM q2route.exe /F"; Flags: runhidden; RunOnceId: "KillUi"
 Filename: "{app}\q2route-service.exe"; Parameters: "uninstall"; Flags: runhidden; RunOnceId: "RemoveService"

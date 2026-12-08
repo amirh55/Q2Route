@@ -70,15 +70,11 @@ fn seed_matches_spec() {
     assert_eq!(
         g,
         vec![
-            (
-                "Shared names (not Iranian)",
-                Action::Proxy("v2ray".into()),
-                true
-            ),
+            ("Iran list exceptions", Action::Proxy("v2ray".into()), true),
             ("Iranian sites", Action::Direct, true),
             ("Steam", Action::Direct, false),
             ("Games", Action::Direct, true),
-            ("Everything else", Action::Proxy("v2ray".into()), true),
+            ("All other traffic", Action::Proxy("v2ray".into()), true),
         ]
     );
     let ids: Vec<_> = c.groups.iter().map(|g| g.id.as_str()).collect();
@@ -805,4 +801,26 @@ fn load_and_parse_agree() {
         Config::parse(&std::fs::read_to_string(&path).unwrap()).unwrap(),
         parsed
     );
+}
+
+#[test]
+fn seed_3_renames_only_untouched_default_group_names() {
+    let mut c = Config::seed();
+    c.seed_version = 2;
+    c.groups
+        .iter_mut()
+        .find(|g| g.id == "not-iranian")
+        .unwrap()
+        .name = "Shared names (not Iranian)".into();
+    // The user renamed this one: it must stay.
+    c.groups
+        .iter_mut()
+        .find(|g| g.id == "everything-else")
+        .unwrap()
+        .name = "My default".into();
+    assert!(c.migrate());
+    let name = |id: &str| c.groups.iter().find(|g| g.id == id).unwrap().name.clone();
+    assert_eq!(name("not-iranian"), "Iran list exceptions");
+    assert_eq!(name("everything-else"), "My default");
+    assert_eq!(c.seed_version, q2route_core::config::SEED_VERSION);
 }

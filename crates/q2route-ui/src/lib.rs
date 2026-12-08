@@ -1,6 +1,7 @@
 //! Q2Route desktop UI library: IPC client, views, settings and tray.
 
 pub mod app;
+pub mod app_icons;
 pub mod client;
 pub mod dpi_guard;
 pub mod file_dialog;

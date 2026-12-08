@@ -151,6 +151,15 @@ pub fn rule_summary(r: &Rule) -> String {
     parts.join(" + ")
 }
 
+/// What a seeded group is for, when its rules alone don't say it.
+pub fn builtin_description(id: &str) -> Option<&'static str> {
+    match id {
+        "not-iranian" => Some("Non-Iranian sites listed in GeoSite IR by mistake; always proxied"),
+        "everything-else" => Some("Anything no other group matches"),
+        _ => None,
+    }
+}
+
 /// Short human summary of a group's rules, e.g. `*.ir` or `steam.exe + children`.
 pub fn summary(g: &Group) -> String {
     if g.catch_all {
@@ -333,10 +342,24 @@ fn card(
                 }
                 ui.add(egui::Label::new(RichText::new(&g.name).strong().size(15.0)).truncate());
             });
-            // One line, ellipsised; the full text is in the tooltip.
+            // One line, ellipsised; the full text is in the tooltip. Built-in
+            // groups whose rules don't explain themselves show what they are.
             let sum = summary(g);
-            ui.add(egui::Label::new(RichText::new(&sum).weak()).truncate())
-                .on_hover_text(sum);
+            let line = builtin_description(&g.id).unwrap_or(&sum);
+            // Half a point of slack: egui's "…" can overshoot by a fraction.
+            let w = (ui.available_width() - 0.5).max(0.0);
+            ui.scope(|ui| {
+                ui.set_max_width(w);
+                ui.add(egui::Label::new(RichText::new(line).weak()).truncate())
+            })
+            .inner
+            .on_hover_text(match builtin_description(&g.id) {
+                Some(d) => format!(
+                    "{d}
+Rules: {sum}"
+                ),
+                None => sum.clone(),
+            });
             let stats = s.groups.get(&g.id);
             let (up, down) = stats.map_or((0, 0), |st| (st.up_bps, st.down_bps));
             ui.weak(format!(

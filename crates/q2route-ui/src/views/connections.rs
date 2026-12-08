@@ -389,6 +389,7 @@ fn parent_row(
                                 theme::palette(ui).secondary,
                                 egui::Stroke::NONE,
                             ));
+                            crate::app_icons::show(ui, &g.exe_path);
                         }
                         if i == 4 {
                             if let Some(route) = &g.route {
@@ -502,6 +503,11 @@ fn row(
                     } else {
                         if i == 0 && indent {
                             ui.add_space(theme::LG);
+                        }
+                        // Flat list: each row shows its app's icon; under a
+                        // parent the icon is already on the parent row.
+                        if i == 0 && !indent {
+                            crate::app_icons::show(ui, &c.exe_path);
                         }
                         let mut t = RichText::new(text);
                         if ended {
@@ -792,7 +798,8 @@ mod tests {
                 })
                 .unwrap_or_else(|| panic!("missing text: {needle}"))
         };
-        let app_x = text_x("a.exe");
+        // The app cell starts with its icon; columns are measured from the cell.
+        let app_x = text_x("a.exe") - crate::app_icons::SHOWN - theme::SM;
         assert!((text_x("1") - app_x - COLS[0] - theme::SM).abs() < 1.0);
         assert!(
             (text_x("example.test 127.0.0.1:443") - app_x - COLS[0] - COLS[1] - 2.0 * theme::SM)

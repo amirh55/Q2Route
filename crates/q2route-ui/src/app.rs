@@ -7,6 +7,7 @@ use q2route_core::ipc::{Request, Response};
 use tokio::sync::oneshot;
 
 use crate::client::Client;
+use crate::icons::{self, Icon};
 use crate::settings::UiSettings;
 use crate::theme::{self, widgets, ButtonKind};
 use crate::tray::{Tray, TrayAction};
@@ -292,30 +293,43 @@ pub fn navigation_contents(ui: &mut egui::Ui, current: &mut Page) {
             ui.add_space(theme::MD);
         }
         let selected = *current == page;
-        let label = egui::RichText::new(page.label())
-            .size(14.0)
-            .color(if selected {
-                palette.accent
-            } else {
-                palette.secondary
-            });
-        let r = ui.add_sized(
-            [ui.available_width(), 36.0],
-            egui::Button::new(label)
-                .wrap_mode(egui::TextWrapMode::Extend)
-                .fill(if selected {
-                    palette.raised
-                } else {
-                    palette.surface
-                })
-                .stroke(egui::Stroke::new(
-                    1.0,
-                    if selected {
-                        palette.border
-                    } else {
-                        palette.surface
-                    },
-                )),
+        let (rect, r) =
+            ui.allocate_exact_size(egui::vec2(ui.available_width(), 36.0), egui::Sense::click());
+        r.widget_info(|| {
+            egui::WidgetInfo::selected(egui::Role::Button, true, selected, page.label())
+        });
+        let fill = if selected || r.hovered() {
+            palette.raised
+        } else {
+            palette.surface
+        };
+        let painter = ui.painter();
+        painter.rect(
+            rect,
+            theme::CONTROL_RADIUS,
+            fill,
+            egui::Stroke::new(1.0, if selected { palette.border } else { fill }),
+            egui::StrokeKind::Inside,
+        );
+        let color = if selected {
+            palette.accent
+        } else if r.hovered() {
+            palette.text
+        } else {
+            palette.secondary
+        };
+        // Left-aligned: icon, then the label.
+        let icon_rect = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 12.0 + icons::SIZE / 2.0, rect.center().y),
+            egui::vec2(icons::SIZE, icons::SIZE),
+        );
+        Icon::for_page(page).paint(painter, icon_rect, color);
+        painter.text(
+            egui::pos2(icon_rect.right() + 10.0, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            page.label(),
+            egui::FontId::proportional(14.0),
+            color,
         );
         if selected {
             ui.painter().rect_filled(

@@ -281,8 +281,20 @@ impl Default for Settings {
 /// Bumped when the seed gains something existing configs should get too
 /// (see [`Config::migrate`]). 1: `geoip:ir` in "Iranian sites".
 /// 2: `geosite:ir` in "Iranian sites", `geosite:steam` in "Steam", the
-/// "Shared names (not Iranian)" group.
-pub const SEED_VERSION: u32 = 2;
+/// "Shared names (not Iranian)" group. 3: clearer default group names
+/// ([`RENAMES`]).
+pub const SEED_VERSION: u32 = 3;
+
+/// Default group names replaced in seed 3: (id, old name, new name). Only a
+/// name the user never changed is replaced.
+pub const RENAMES: [(&str, &str, &str); 2] = [
+    (
+        "not-iranian",
+        "Shared names (not Iranian)",
+        "Iran list exceptions",
+    ),
+    ("everything-else", "Everything else", "All other traffic"),
+];
 
 /// Roots anyone can register under; `geosite:ir` lists them, but they are
 /// not Iranian, so the seed proxies them ahead of "Iranian sites".
@@ -340,7 +352,7 @@ impl Config {
             groups: vec![
                 group(
                     "not-iranian",
-                    "Shared names (not Iranian)",
+                    "Iran list exceptions",
                     true,
                     Action::Proxy("v2ray".into()),
                     vec![Rule {
@@ -387,7 +399,7 @@ impl Config {
                 group("games", "Games", true, Action::Direct, vec![], false),
                 group(
                     "everything-else",
-                    "Everything else",
+                    "All other traffic",
                     true,
                     Action::Proxy("v2ray".into()),
                     vec![],
@@ -550,7 +562,7 @@ impl Config {
                         at,
                         Group {
                             id: "not-iranian".into(),
-                            name: "Shared names (not Iranian)".into(),
+                            name: "Iran list exceptions".into(),
                             enabled: true,
                             action: Action::Proxy(self.default_proxy.clone()),
                             rules: vec![Rule {
@@ -591,6 +603,13 @@ impl Config {
                         domains: vec!["geosite:steam".into()],
                         ..Rule::default()
                     });
+                }
+            }
+        }
+        if self.seed_version < 3 {
+            for (id, old, new) in RENAMES {
+                if let Some(g) = self.groups.iter_mut().find(|g| g.id == id && g.name == old) {
+                    g.name = new.into();
                 }
             }
         }
